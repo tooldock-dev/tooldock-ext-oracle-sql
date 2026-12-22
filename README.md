@@ -50,6 +50,18 @@ ToolDock 擴充：連線 Oracle 資料庫並執行 SQL 指令，查詢結果以�
 - **查詢結果**：以表格顯示，並標示欄位型別、`NULL` 值和執行時間。超過列數上限時會截斷並提示。
   - 「匯出 CSV」存成 CSV 檔（UTF-8 BOM，Excel 可直接開啟）。
   - 「⇄ 分享結果…」以 `tooldock.table` 交給其他工具，例如報表產生器做成報表，或交給資料轉換工具轉成 CSV / JSON（需要 ToolDock 1.4.0 以上）。數字、日期依交換格式的型別傳送；二進位欄位以畫面上的文字傳送。
+  - 「轉成 SQL…」把查詢結果組成指令，可以複製、插入編輯器或存成 `.sql`：
+    - **SELECT**：`SELECT * FROM 資料表 WHERE …`，條件由結果的值組成（單一欄位用 `IN`，多個欄位用 `AND`／`OR`）。
+    - **INSERT**、**DELETE**：每一列一個完整指令。
+    - 資料表名稱由查詢帶入，可以修改；條件欄位預設為主鍵，其次是 `ROWID`，都沒有時使用全部可比較的欄位，也可以自己勾選。`DELETE` 的條件不是主鍵或 `ROWID` 時會警告可能刪除多列。
+    - 虛擬欄位與 `GENERATED ALWAYS` 識別欄位預設不寫入 `INSERT`。只包含已取回的列；超過 32 bytes 的 BLOB 等無法組成字面值的值改為 `NULL` 並警告；TIMESTAMP 只保留到毫秒。
+- **資料編輯**：
+  - 查詢單一資料表後按「✎ 編輯資料」，或在資料表的結構畫面按「✎ 編輯資料」。可以直接修改 `WHERE`／`ORDER BY` 重新查詢。含 JOIN、彙總、`DISTINCT` 的查詢不能編輯。
+  - 點擊儲存格修改：`Enter` 確定、`Shift + Enter` 換行、`Tab` 下一欄、`Esc` 取消，清空就是 `NULL`。可以新增一列（沒有填的欄位使用資料庫的預設值）或刪除一列。
+  - 變更先留在畫面上。按「儲存變更」會組成完整的 `INSERT`／`UPDATE`／`DELETE` 指令供預覽，確認後才執行；更新與刪除以 `ROWID` 指定資料列。
+  - 任何一句失敗，這次的變更會全部回復，先前未提交的交易不受影響。成功後仍要按 Commit 才會提交（開啟自動提交時除外）。
+  - 不會檢查資料在載入之後是否被其他人改過，後儲存的會覆蓋先儲存的欄位。
+  - BLOB、INTERVAL 等型別與虛擬欄位只能檢視。
 - **PL/SQL**：自動讀取並顯示 `DBMS_OUTPUT` 的輸出。
 - **錯誤**：顯示 `ORA-xxxxx` 錯誤代碼與訊息。
 - **交易**：
@@ -142,12 +154,14 @@ npm run build:editor  # 修改 src-ui/ 或升級 @codemirror/*、sql-formatter �
 | 測試檔 | 內容 |
 |---|---|
 | `test/sql-format.test.js` | SQL 排版：綁定變數、註解、PL/SQL 區塊與 `/` 保留，無法解析時保持原樣 |
+| `test/sql-gen.test.js` | 產生 SQL：字面值與跳脫、SELECT／INSERT／DELETE、單一資料表的判斷、編輯變更的指令 |
+| `test/data-edit.test.js` | 需要資料庫：產生的指令執行後資料與原本相同；資料編輯的更新、刪除、新增、回復與自動提交 |
 | `test/table-share.test.js` | 編輯器查詢結果轉成 `tooldock.table` 的型別與值 |
 | `test/sql-exchange.test.js` | `tooldock.sql` 的解析、分類、型別轉換 |
 | `test/exchange.test.js` | 接收端往返：用假的 `ctx` 送交換包給 `backend/exchange.js`，檢查產生端拿到的 `ImportResult`。<br>不需要資料庫：拒絕、取消、擴充停止、不允許的語句、未試跑、缺密碼。<br>需要資料庫：執行成功的結果、從檔案匯入時不回傳結果、分享查詢結果（`tooldock.table`）、執行失敗、重複匯入 |
 | `test/oracle.test.js` | 需要資料庫：交易、試跑、`expect`、`maxRows` 與型別轉換 |
 
-需要資料庫的測試會連到真正的 Oracle，沒有設定下面的環境變數時會略過。測試會建立名稱以 `TDX_T_`、`TDX_X_` 開頭的暫時資料表，結束時刪除：
+需要資料庫的測試會連到真正的 Oracle，沒有設定下面的環境變數時會略過。測試會建立名稱以 `TDX_T_`、`TDX_X_`、`TDX_E_` 開頭的暫時資料表，結束時刪除：
 
 ```bash
 ORACLE_TEST_CONNECT=localhost:1521/FREEPDB1 ORACLE_TEST_USER=tdx_test ORACLE_TEST_PASSWORD=… npm test

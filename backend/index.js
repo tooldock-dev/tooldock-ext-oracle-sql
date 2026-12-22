@@ -11,8 +11,9 @@ const path = require('path');
 const crypto = require('crypto');
 const oracledb = require('oracledb');
 const { splitSql, statementAt, bindNames } = require('./sql-split');
-const { columnType } = require('./exchange-exec');
+const { columnType, fetchTypeHandler, normalizeDecimal } = require('./exchange-exec');
 const { toTable } = require('./table-share');
+const sqlGen = require('./sql-gen');
 
 oracledb.fetchAsString = [oracledb.CLOB, oracledb.NCLOB];
 
@@ -129,11 +130,20 @@ exports.activate = (ctx) => {
     if (v instanceof Date) {
       /** @param {number} n */
       const p = (n) => String(n).padStart(2, '0');
-      return `${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())} ${p(v.getHours())}:${p(v.getMinutes())}:${p(v.getSeconds())}`;
+      const ms = v.getMilliseconds();
+      return `${String(v.getFullYear()).padStart(4, '0')}-${p(v.getMonth() + 1)}-${p(v.getDate())} ${p(v.getHours())}:${p(v.getMinutes())}:${p(v.getSeconds())}${ms ? `.${String(ms).padStart(3, '0')}` : ''}`;
     }
     if (Buffer.isBuffer(v)) return v.length <= 32 ? `0x${v.toString('hex').toUpperCase()}` : `<BLOB ${v.length} bytes>`;
     if (typeof v === 'object') return JSON.stringify(v);
     return v;
+  }
+
+  /** NUMBER 以字串取回：JS 數字能完整表示時轉成數字，否則保留字串，不失去精度 @param {any} v */
+  function numberCell(v) {
+    if (typeof v !== 'string') return cell(v);
+    if (/e/i.test(v)) return v;
+    const s = normalizeDecimal(v);
+    return String(Number(s)) === s ? Number(s) : s;
   }
 
   /** 讀取 DBMS_OUTPUT 緩衝區 @param {import('oracledb').Connection} conn */
@@ -202,6 +212,7 @@ exports.activate = (ctx) => {
         maxRows: opt.maxRows + 1,
         autoCommit: opt.autoCommit,
         outFormat: oracledb.OUT_FORMAT_ARRAY,
+        fetchTypeHandler,
       }));
       const ms = Date.now() - t0;
       const output = await readDbmsOutput(conn);
@@ -209,10 +220,15 @@ exports.activate = (ctx) => {
       if (r.metaData) {
         const truncated = r.rows.length > opt.maxRows;
         const raw = truncated ? r.rows.slice(0, opt.maxRows) : r.rows;
-        const rows = raw.map((/** @type {any[]} */ row) => row.map(cell));
+        const isNumber = r.metaData.map((/** @type {any} */ m) => m.dbType === oracledb.DB_TYPE_NUMBER);
+        const rows = raw.map((/** @type {any[]} */ row) => row.map((v, ci) => (isNumber[ci] ? numberCell(v) : cell(v))));
         // type：畫面顯示的 Oracle 型別；xtype：分享成 tooldock.table 時的〈6.4〉型別
         const columns = r.metaData.map((/** @type {any} */ m, /** @type {number} */ ci) => ({ name: m.name, type: m.dbTypeName || '', xtype: columnType(m, raw, ci) }));
-        return { ok: true, kind: 'query', sql: stmt.sql, ms, columns, rows, truncated, output, bound };
+        return {
+          ok: true, kind: 'query', sql: stmt.sql, ms, columns, rows, truncated, output, bound,
+          single: sqlGen.parseSingleTable(stmt.sql), // 只查單一資料表時才有「編輯資料」
+          tableGuess: sqlGen.guessTable(stmt.sql),
+        };
       }
       const dml = ['INSERT', 'UPDATE', 'DELETE', 'MERGE'].includes(keyword);
       if (dml && !opt.autoCommit) s.pending = true;
@@ -463,6 +479,152 @@ exports.activate = (ctx) => {
       else if (type === 'RAW') type += `(${r.LEN})`;
       return { pos: r.POS, name: r.NAME, type, nullable: r.NULLABLE === 'Y', pk: r.PK === 'Y', comments: r.COMMENTS || '' };
     });
+  });
+
+  /* ───────── 產生 SQL 與資料編輯 ───────── */
+
+  /**
+   * 資料表的欄位資訊；名稱是同義詞時換成實際的資料表。找不到時回傳 null。
+   * @param {any} sid @param {string} table SQL 中的資料表名稱
+   */
+  async function tableInfo(sid, table) {
+    const parsed = sqlGen.parseTableName(table);
+    const current = (await meta(sid, "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS S FROM DUAL"))[0].S;
+    let owner = parsed.owner || current;
+    let name = parsed.name;
+    const read = () => meta(sid, `
+      SELECT c.column_name AS name, c.data_type AS type, c.char_length AS char_len, c.nullable AS nullable, c.virtual_column AS virt,
+             (SELECT 'Y' FROM all_cons_columns k JOIN all_constraints n ON n.owner = k.owner AND n.constraint_name = k.constraint_name
+               WHERE n.constraint_type = 'P' AND k.owner = c.owner AND k.table_name = c.table_name AND k.column_name = c.column_name AND ROWNUM = 1) AS pk
+      FROM all_tab_cols c
+      WHERE c.owner = :owner AND c.table_name = :name AND c.hidden_column = 'NO'
+      ORDER BY c.column_id`, { owner, name });
+    let rows = await read();
+    if (!rows.length) {
+      const syn = (await meta(sid, `
+        SELECT table_owner AS o, table_name AS n FROM all_synonyms
+        WHERE synonym_name = :name AND owner IN (:owner, 'PUBLIC') AND db_link IS NULL
+        ORDER BY CASE WHEN owner = 'PUBLIC' THEN 1 ELSE 0 END`, { owner, name }))[0];
+      if (!syn) return null;
+      owner = syn.O;
+      name = syn.N;
+      rows = await read();
+      if (!rows.length) return null;
+    }
+    // GENERATED ALWAYS AS IDENTITY 不能指定值（12c 以前沒有這個檢視表）
+    const identity = new Set(await meta(sid, "SELECT column_name AS n FROM all_tab_identity_cols WHERE owner = :owner AND table_name = :name AND generation_type = 'ALWAYS'", { owner, name })
+      .then((list) => list.map((/** @type {any} */ x) => x.N), () => []));
+    return rows.map((/** @type {any} */ c) => {
+      const generated = c.VIRT === 'YES' || identity.has(c.NAME);
+      return { name: c.NAME, type: c.TYPE, nullable: c.NULLABLE === 'Y', pk: c.PK === 'Y', generated, editable: !generated && sqlGen.isEditable(c.TYPE) };
+    });
+  }
+
+  /** 產生 SQL 的對話框：每個結果欄位能不能用、預設要不要選 */
+  ctx.ui.handle('sqlExportInfo', async ({ sid, table, columns }) => {
+    /** @type {any[] | null} */
+    let info = null;
+    try { info = await tableInfo(sid, table); } catch { /* 連線忙碌或名稱不正確：不依資料表判斷 */ }
+    const by = new Map((info || []).map((c) => [c.name, c]));
+    const hasPk = !!info && info.some((c) => c.pk) && info.filter((c) => c.pk).every((c) => columns.some((/** @type {any} */ x) => x.name === c.name));
+    const isRowid = (/** @type {any} */ c) => c.name === 'ROWID' && /ROWID/.test(c.type);
+    const hasRowid = columns.some(isRowid);
+    return {
+      found: !!info,
+      keyKind: hasPk ? 'pk' : hasRowid ? 'rowid' : 'all',
+      columns: columns.map((/** @type {any} */ c) => {
+        const t = by.get(c.name);
+        const known = !info || !!t || isRowid(c);
+        const comparable = known && sqlGen.isComparable(c.type);
+        return {
+          pk: !!(t && t.pk),
+          insertable: known && !/ROWID/.test(c.type),
+          use: known && !/ROWID/.test(c.type) && !(t && t.generated),
+          comparable,
+          key: comparable && (hasPk ? !!(t && t.pk) : hasRowid ? isRowid(c) : !/^TIMESTAMP|^BINARY_/.test(c.type)),
+        };
+      }),
+    };
+  });
+
+  ctx.ui.handle('generateSql', (opt) => sqlGen.generateSql(opt));
+
+  /** 沒有其他指令在執行時才執行 fn @template T @param {Session} s @param {() => Promise<T>} fn @returns {Promise<T>} */
+  async function exclusive(s, fn) {
+    if (s.running) throw new Error('這條連線上一個指令還在執行中');
+    s.running = true;
+    emit();
+    try { return await fn(); } finally { s.running = false; emit(); }
+  }
+
+  /**
+   * 載入可編輯的資料：查詢單一資料表的所有欄位與 ROWID。
+   * 條件含 :參數而沒有提供值時，回傳 { needBinds }，與 execute 相同。
+   */
+  ctx.ui.handle('editLoad', async ({ sid, table, alias, tail, binds }) => {
+    const s = session(sid);
+    const sql = sqlGen.buildEditQuery({ table, alias, tail });
+    /** @type {Record<string, BindValue>} */
+    const remembered = ctx.storage.get('bindValues', {});
+    /** @type {Record<string, BindValue>} */
+    const values = {};
+    for (const [k, v] of Object.entries(binds || {})) values[k.toUpperCase()] = /** @type {BindValue} */ (v);
+    const names = bindNames(sql);
+    if (names.some((n) => !values[n.toUpperCase()])) {
+      return { needBinds: names.map((n) => ({ name: n, last: values[n.toUpperCase()] || remembered[n.toUpperCase()] || null })) };
+    }
+    if (names.length) ctx.storage.set('bindValues', { ...remembered, ...values });
+    const info = await tableInfo(sid, table);
+    if (!info) throw new Error(`找不到資料表 ${table}，或沒有權限讀取它的欄位`);
+    const r = /** @type {any} */ (await exclusive(s, () => runOne(s, { sql, plsql: false }, { maxRows: Math.max(1, Number(setting('maxRows', 500))), autoCommit: false }, values)));
+    if (!r.ok) {
+      // ORA-01445 / 01446：檢視表含 JOIN、DISTINCT、GROUP BY 時沒有 ROWID
+      throw new Error(/ORA-0144[56]/.test(r.error) ? `這個檢視表沒有可對應的 ROWID，不能編輯（${r.error}）` : r.error);
+    }
+    const by = new Map(info.map((/** @type {any} */ c) => [c.name, c]));
+    const last = r.columns.length - 1;
+    return {
+      sql, ms: r.ms, truncated: r.truncated, binds: values,
+      columns: r.columns.slice(0, last).map((/** @type {any} */ c) => ({ ...c, ...(by.get(c.name) || { editable: false }), type: c.type })),
+      rows: r.rows.map((/** @type {any[]} */ row) => ({ rowid: row[last], values: row.slice(0, last) })),
+    };
+  });
+
+  /** @param {any} sid @param {string} table @param {any} changes */
+  async function changeStatements(sid, table, changes) {
+    const info = await tableInfo(sid, table);
+    if (!info) throw new Error(`找不到資料表 ${table}`);
+    return sqlGen.buildChanges(table, info.filter((/** @type {any} */ c) => c.editable), changes);
+  }
+
+  /** 預覽：把變更組成完整的 INSERT / UPDATE / DELETE 指令，不執行 */
+  ctx.ui.handle('editPreview', ({ sid, table, changes }) => changeStatements(sid, table, changes));
+
+  /**
+   * 執行變更。全部成功才算數：任何一句失敗，或更新／刪除不是剛好一列，就回復到執行前（不影響先前未提交的交易）。
+   */
+  ctx.ui.handle('editApply', async ({ sid, table, changes }) => {
+    const s = session(sid);
+    const list = await changeStatements(sid, table, changes);
+    const autoCommit = !!setting('autoCommit', false);
+    await exclusive(s, async () => {
+      await s.conn.execute('SAVEPOINT tdx_edit');
+      let sql = '';
+      try {
+        for (const st of list) {
+          sql = st.sql;
+          const r = await s.conn.execute(sql, {}, { autoCommit: false });
+          if (r.rowsAffected !== 1) throw new Error(`影響 ${r.rowsAffected ?? 0} 列（應為 1 列），這筆資料可能已被刪除或搬移，請重新查詢`);
+        }
+      } catch (err) {
+        await s.conn.execute('ROLLBACK TO SAVEPOINT tdx_edit').catch(() => {}); // 連線已斷時由資料庫回復，仍回報原本的錯誤
+        const short = sql.length > 500 ? `${sql.slice(0, 500)}…` : sql;
+        throw new Error(`${err instanceof Error ? err.message : err}\n\n${short}\n\n這次的變更都沒有寫入。`);
+      }
+      s.pending = true;
+      if (autoCommit) { await s.conn.commit(); s.pending = false; }
+    });
+    return { count: list.length, committed: autoCommit, state: state() };
   });
 
   /* ───────── SQL 保存 ───────── */
