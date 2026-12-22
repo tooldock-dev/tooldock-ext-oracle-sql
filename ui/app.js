@@ -112,6 +112,7 @@ function applyActive() {
   btn('#cancelBtn').disabled = !(s && s.running);
   btn('#commitBtn').disabled = !(s && s.pending);
   btn('#rollbackBtn').disabled = !(s && s.pending);
+  btn('#ddlOpen').disabled = !s || s.running;
   autoCommit.checked = st.autoCommit;
 
   const selected = profileSel.value;
@@ -739,11 +740,12 @@ async function showDescribe(name) {
     $('#pane').innerHTML = `<div class="row" style="padding:8px 12px">
         <b>${td.escape(qualified(name))}</b><span class="badge">${obj && obj.TYPE === 'VIEW' ? '檢視表' : '資料表'}</span>
         <span class="muted" style="font-size:12px">${td.escape((obj && obj.COMMENTS) || '')}</span><span class="spacer"></span>
-        <button class="secondary" id="dEdit" title="新增、修改、刪除資料列">✎ 編輯資料</button><button class="secondary" id="dTop">查詢前 100 列</button><button class="ghost" id="dSelect">插入 SELECT</button><button class="ghost" id="dName">插入名稱</button></div>
+        <button class="secondary" id="dEdit" title="新增、修改、刪除資料列">✎ 編輯資料</button><button class="secondary" id="dTop">查詢前 100 列</button><button class="ghost" id="dDdl" title="逆向工程：產生這個物件的 CREATE 指令">產生 DDL</button><button class="ghost" id="dSelect">插入 SELECT</button><button class="ghost" id="dName">插入名稱</button></div>
       <table class="grid"><thead><tr><th>#</th><th>欄位</th><th>型別</th><th>可為 NULL</th><th>說明</th></tr></thead><tbody>
       ${cols.map((/** @type {any} */ c) => `<tr><td class="rn">${c.pos}</td><td>${c.pk ? '🔑 ' : ''}${td.escape(c.name)}</td><td><code>${td.escape(c.type)}</code></td><td>${c.nullable ? 'Y' : '<b>N</b>'}</td><td class="muted">${td.escape(c.comments)}</td></tr>`).join('')}
       </tbody></table>`;
     $('#dEdit').onclick = () => openEdit({ table: qualified(name), alias: '', tail: '', binds: null });
+    $('#dDdl').onclick = () => openDdl({ type: obj ? obj.TYPE : 'TABLE', name });
     $('#dTop').onclick = () => queryTop(name);
     $('#dName').onclick = () => { editor.setRangeText(qualified(name), editor.selectionStart, editor.selectionEnd, 'end'); editor.focus(); };
     $('#dSelect').onclick = () => {
@@ -767,6 +769,7 @@ $('#objList').addEventListener('dblclick', (e) => {
 $('#objFilter').addEventListener('input', renderObjects);
 schemaSel.addEventListener('change', loadObjects);
 $('#refreshObjects').onclick = loadObjects;
+$('#ddlOpen').onclick = () => openDdl(null);
 
 /* ───────── 側欄：已存 SQL ───────── */
 

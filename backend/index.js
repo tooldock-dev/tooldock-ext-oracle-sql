@@ -14,6 +14,7 @@ const { splitSql, statementAt, bindNames } = require('./sql-split');
 const { columnType, fetchTypeHandler, normalizeDecimal } = require('./exchange-exec');
 const { toTable } = require('./table-share');
 const sqlGen = require('./sql-gen');
+const ddl = require('./ddl');
 
 oracledb.fetchAsString = [oracledb.CLOB, oracledb.NCLOB];
 
@@ -24,7 +25,7 @@ oracledb.fetchAsString = [oracledb.CLOB, oracledb.NCLOB];
 /**
  * @typedef {{
  *   id: string, seq: number, profile: Profile, conn: import('oracledb').Connection,
- *   pending: boolean, running: boolean,
+ *   pending: boolean, running: boolean, cancelled?: boolean,
  *   dbName: string, schema: string, serverVersion: string, connectedAt: number
  * }} Session
  */
@@ -424,7 +425,7 @@ exports.activate = (ctx) => {
 
   ctx.ui.handle('cancel', async (sid) => {
     const s = sessions.get(String(sid || ''));
-    if (s && s.running) await s.conn.break();
+    if (s && s.running) { s.cancelled = true; await s.conn.break(); }
     return true;
   });
 
@@ -625,6 +626,29 @@ exports.activate = (ctx) => {
       if (autoCommit) { await s.conn.commit(); s.pending = false; }
     });
     return { count: list.length, committed: autoCommit, state: state() };
+  });
+
+  /* ───────── 逆向工程：由現有物件產生 DDL ───────── */
+
+  /** @param {Session} s @returns {import('./ddl').Query} */
+  const dictQuery = (s) => async (sql, binds) => /** @type {any} */ (await s.conn.execute(sql, binds, { outFormat: oracledb.OUT_FORMAT_OBJECT, maxRows: 0 })).rows;
+
+  ctx.ui.handle('ddlObjects', async ({ sid, owner }) => {
+    const s = session(sid);
+    return exclusive(s, () => ddl.listDdlObjects(dictQuery(s), String(owner || '')));
+  });
+
+  /** 產生期間以 ddlProgress 事件回報進度；可用 cancel 停止 */
+  ctx.ui.handle('generateDdl', async ({ sid, owner, objects, options }) => {
+    const s = session(sid);
+    return exclusive(s, () => {
+      s.cancelled = false;
+      return ddl.generateDdl({
+        conn: s.conn, query: dictQuery(s), owner: String(owner || ''), objects, options,
+        isCancelled: () => !!s.cancelled,
+        onProgress: (done, total) => ctx.ui.emit('ddlProgress', { sid: s.id, done, total }),
+      });
+    });
   });
 
   /* ───────── SQL 保存 ───────── */

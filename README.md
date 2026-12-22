@@ -31,6 +31,13 @@ ToolDock 擴充：連線 Oracle 資料庫並執行 SQL 指令，查詢結果以�
   - 側欄列出目前 schema（也可以切換到其他有權限的 schema）的資料表和檢視表，並顯示筆數與註解，可以篩選。
   - 點擊顯示欄位結構：型別、主鍵、NOT NULL、欄位註解。
   - 雙擊會查詢前 100 列；也可以把 SELECT 範本或名稱插入編輯器。
+- **逆向工程（產生 DDL）**：由資料庫現有的物件反推出 `CREATE` 指令。
+  - 側欄的「產生 DDL…」可以選擇整個 schema 或其中幾個物件；資料表結構畫面的「產生 DDL」只產生那一個。結果可以複製、插入編輯器或存成 `.sql`。
+  - 支援資料表、檢視表、物化檢視表、序號、同義詞、型別、函式、程序、套件、觸發程序。
+  - 依相依關係排序，索引、外鍵、觸發程序、註解排在物件之後，互相參照的資料表也能依序建立。
+  - 選項：索引、觸發程序與註解（預設包含）、授權、加上 schema 名稱、儲存參數。沒有加上 schema 名稱時，參照到其他 schema 的名稱仍會保留；檢視表與 PL/SQL 內文裡寫的 schema 不會更改。
+  - 使用 Oracle 的 `DBMS_METADATA`，只讀取定義，不包含資料，也不影響未提交的交易。其他 schema 的物件需要 `SELECT_CATALOG_ROLE`；無法讀取的物件會列出，其他物件照常產生。
+  - 每種物件第一次產生時，資料庫可能需要十幾秒準備，之後會快很多；過程中可以停止。
 - **SQL 保存**：
   - 用 `⌘/Ctrl + S` 或「儲存目前 SQL」把編輯器內容存成一則有名稱的 SQL，可以搜尋、載入、刪除；同名會覆寫。
   - 可以開啟 `.sql` 檔，或另存為 `.sql` 檔。
@@ -155,13 +162,15 @@ npm run build:editor  # 修改 src-ui/ 或升級 @codemirror/*、sql-formatter �
 |---|---|
 | `test/sql-format.test.js` | SQL 排版：綁定變數、註解、PL/SQL 區塊與 `/` 保留，無法解析時保持原樣 |
 | `test/sql-gen.test.js` | 產生 SQL：字面值與跳脫、SELECT／INSERT／DELETE、單一資料表的判斷、編輯變更的指令 |
+| `test/ddl.test.js` | 產生 DDL：移除 schema 名稱、結尾符號、相依排序 |
+| `test/ddl-db.test.js` | 需要資料庫：產生 DDL 後刪除物件，執行產生的指令，再產生一次結果相同 |
 | `test/data-edit.test.js` | 需要資料庫：產生的指令執行後資料與原本相同；資料編輯的更新、刪除、新增、回復與自動提交 |
 | `test/table-share.test.js` | 編輯器查詢結果轉成 `tooldock.table` 的型別與值 |
 | `test/sql-exchange.test.js` | `tooldock.sql` 的解析、分類、型別轉換 |
 | `test/exchange.test.js` | 接收端往返：用假的 `ctx` 送交換包給 `backend/exchange.js`，檢查產生端拿到的 `ImportResult`。<br>不需要資料庫：拒絕、取消、擴充停止、不允許的語句、未試跑、缺密碼。<br>需要資料庫：執行成功的結果、從檔案匯入時不回傳結果、分享查詢結果（`tooldock.table`）、執行失敗、重複匯入 |
 | `test/oracle.test.js` | 需要資料庫：交易、試跑、`expect`、`maxRows` 與型別轉換 |
 
-需要資料庫的測試會連到真正的 Oracle，沒有設定下面的環境變數時會略過。測試會建立名稱以 `TDX_T_`、`TDX_X_`、`TDX_E_` 開頭的暫時資料表，結束時刪除：
+需要資料庫的測試會連到真正的 Oracle，沒有設定下面的環境變數時會略過。測試會建立名稱以 `TDX_T_`、`TDX_X_`、`TDX_E_`、`TDX_D_` 開頭的暫時物件，結束時刪除。`test/ddl-db.test.js` 的帳號另外需要建立檢視表、物化檢視表、序號、觸發程序、程序、型別、同義詞的權限：
 
 ```bash
 ORACLE_TEST_CONNECT=localhost:1521/FREEPDB1 ORACLE_TEST_USER=tdx_test ORACLE_TEST_PASSWORD=… npm test
