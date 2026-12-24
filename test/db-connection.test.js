@@ -70,6 +70,33 @@ test('連線與執行（Oracle）', { skip }, async (t) => {
       await call('disconnect', sid);
     });
 
+  await t.test('產生 DDL 時可以停止或強制中斷，之後可以再產生', async () => {
+      const sid = await connect();
+      const objects = (await call('ddlObjects', { sid, owner })).filter((o) => o.name.startsWith(T) && o.type === 'TABLE');
+      assert.ok(objects.length >= 2);
+      const many = Array.from({ length: 200 }, () => objects).flat(); // 重複同樣的物件，讓產生持續夠久
+      const gen = (list) => call('generateDdl', { sid, owner, objects: list, options: { related: false } });
+
+      let p = assert.rejects(gen(many), /已停止產生/);
+      await sleep(300);
+      assert.equal((await call('cancel', sid)).sessions.find((s) => s.id === sid).stopping, true);
+      await p;
+      await exec(sid, 'SELECT 1 FROM dual;');
+
+      p = assert.rejects(gen(many), /已停止產生/);
+      await sleep(300);
+      const t0 = Date.now();
+      const force = call('forceStop', sid, { reconnect: true });
+      await p;
+      assert.ok(Date.now() - t0 < 3000, `花了 ${Date.now() - t0} ms`);
+      const f = await force;
+      assert.ok(f.reconnected, f.error);
+      const r = await gen(objects.slice(0, 1));
+      assert.deepEqual([r.failed, r.count > 0], [[], true]);
+      assert.equal((await call('state')).sessions.find((x) => x.id === sid).running, false);
+      await call('disconnect', sid);
+    });
+
   await t.test('取消連線：主機沒有回應時不必等', async () => {
       const sockets = [];
       const server = net.createServer((c) => sockets.push(c)).listen(0, '127.0.0.1');

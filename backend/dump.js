@@ -9,6 +9,7 @@ const fs = require('fs');
 const oracledb = require('oracledb');
 const { ident, qualify, str } = require('./ddl');
 const meta = require('./schema-meta');
+const { fetchDdl, stripSchema, terminate } = require('./ddl-export');
 
 const CHUNK = 1000; // 每段字串的字元數（中文 3 bytes，不超過 4000 bytes 的常值上限）
 const RAW_CHUNK = 1000; // 每段二進位的 bytes 數
@@ -135,6 +136,27 @@ function sortByDeps(names, deps) {
 }
 
 /**
+ * 開始唯讀交易，讓所有資料表是同一個時間點的內容。
+ * 資料表剛建立或修改過（數秒內）時，唯讀交易讀取它會得到 ORA-01466：等一下再重新開始。
+ * @param {import('oracledb').Connection} conn @param {string[]} tables @param {() => void} check 已取消時丟出錯誤
+ */
+async function beginSnapshot(conn, tables, check) {
+  for (let left = 15; ; left--) {
+    check();
+    await conn.commit();
+    await conn.execute('SET TRANSACTION READ ONLY');
+    try {
+      for (const t of tables) await conn.execute(`SELECT 1 FROM ${t} WHERE ROWNUM = 1`);
+      return;
+    } catch (err) {
+      if (/** @type {any} */ (err).errorNum !== 1466) throw err;
+      if (!left) throw new Error(`資料表的結構剛剛有變更，請稍後再匯出\n${/** @type {Error} */ (err).message}`);
+      await new Promise((r) => { setTimeout(r, 1000); });
+    }
+  }
+}
+
+/**
  * @param {import('oracledb').Connection} conn 專用連線：會設定唯讀交易，讓所有資料表是同一個時間點的內容
  * @param {string} file
  * @param {{ owner: string, tables: string[], structure: boolean, data: boolean, schemaPrefix: boolean }} opt
@@ -154,18 +176,12 @@ async function dump(conn, file, opt, hooks) {
   /** @type {Map<string, { table: string, after: string[], fk: string[], triggers: string[] }>} */
   const ddl = new Map();
   if (opt.structure) {
-    await conn.execute(`BEGIN
-      DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE);
-      DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE);
-      DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'STORAGE', FALSE);
-      DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'REF_CONSTRAINTS', FALSE);
-    END;`);
-    if (!opt.schemaPrefix) {
-      await conn.execute("BEGIN DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'EMIT_SCHEMA', FALSE); END;")
-        .catch(() => warnings.push('這個資料庫版本無法省略 schema 名稱，結構的部分會保留 schema'));
-    }
-    const get = async (/** @type {string} */ type, /** @type {string} */ name) => String((/** @type {any} */ (await conn.execute(
-      'SELECT DBMS_METADATA.GET_DDL(:t, :n, :o) FROM DUAL', { t: type, n: name, o: owner }))).rows[0][0]).trim();
+    /** 一個物件可能有多個指令（例如 CREATE TRIGGER 與 ALTER TRIGGER … DISABLE），逐一加上結尾符號 @param {string} type @param {string} name */
+    const get = async (type, name) => {
+      const list = await fetchDdl(conn, type, owner, name, false, false);
+      if (!list.length) throw new Error(`無法讀取 ${type} ${name} 的定義，可能沒有權限（其他 schema 的物件需要 SELECT_CATALOG_ROLE）`);
+      return list.map((x) => terminate(opt.schemaPrefix ? x : stripSchema(x, owner))).join('\n');
+    };
     for (const [index, n] of names.entries()) {
       check();
       hooks.progress({ stage: 'structure', table: n, index, total: names.length, rows: 0 });
@@ -196,8 +212,7 @@ async function dump(conn, file, opt, hooks) {
     await write(`-- Oracle SQL 工具匯出：${new Date().toISOString()}\n-- Schema：${owner}，資料表：${names.length} 個（${opt.structure ? '結構' : ''}${opt.structure && opt.data ? '與' : ''}${opt.data ? '資料' : ''}）\n\n`);
     for (const d of ddl.values()) await write(`${d.table}\n\n`);
     if (opt.data) {
-      await conn.commit();
-      await conn.execute('SET TRANSACTION READ ONLY');
+      await beginSnapshot(conn, names.map((n) => qualify(owner, n)), check);
       for (const [index, n] of names.entries()) {
         check();
         const all = (colMap.get(n) || []).filter((c) => !c.virtual);

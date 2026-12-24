@@ -112,11 +112,13 @@ function applyActive() {
   btn('#runAllBtn').disabled = !s || s.running;
   btn('#cancelBtn').disabled = !(s && s.running);
   // 已送出停止但資料庫還沒回應：同一個按鈕改成強制中斷
-  btn('#cancelBtn').textContent = s && s.stopping ? '■ 強制中斷' : '■ 停止';
+  btn('#cancelBtn').textContent = stopLabel(ui.activeSid);
   btn('#cancelBtn').title = s && s.stopping ? '資料庫還沒有回應停止要求；可以直接切斷連線' : '停止目前的指令，連線與交易保留';
   updateEditDialog();
+  dxButtons();
   btn('#commitBtn').disabled = !(s && s.pending);
   btn('#rollbackBtn').disabled = !(s && s.pending);
+  btn('#ddlOpen').disabled = !s || s.running;
   autoCommit.checked = st.autoCommit;
 
   const selected = profileSel.value;
@@ -580,15 +582,20 @@ async function run(which) {
 
 $('#runBtn').onclick = () => run('current');
 $('#runAllBtn').onclick = () => run('all');
-$('#cancelBtn').onclick = async () => {
-  const s = cur();
+/** 要求停止這條連線目前的指令；已要求過而資料庫還沒回應時，改為詢問是否強制中斷 @param {string | null} sid */
+async function stopSession(sid) {
+  const find = () => ui.state.sessions.find((x) => x.id === sid);
+  const s = find();
   if (!s || !s.running) return;
   if (s.stopping) { await forceStop(s, true); return; }
   try {
     applyState(await td.invoke('cancel', s.id));
-    if (cur()?.stopping) setFoot('已要求停止，等待資料庫回應…　太久沒有反應時可按「強制中斷」');
+    if (find()?.stopping) setFoot('已要求停止，等待資料庫回應…　太久沒有反應時可按「強制中斷」');
   } catch (err) { td.toast(msgOf(err), 'error'); }
-};
+}
+/** 停止按鈕的文字 @param {string | null} sid */
+const stopLabel = (sid) => (ui.state.sessions.find((x) => x.id === sid)?.stopping ? '■ 強制中斷' : '■ 停止');
+$('#cancelBtn').onclick = () => stopSession(ui.activeSid);
 $('#commitBtn').onclick = async () => {
   try { applyState(await td.invoke('commit', ui.activeSid)); setFoot('已提交（Commit）'); } catch (err) { td.toast(msgOf(err), 'error'); }
 };
@@ -816,12 +823,13 @@ async function showDescribe(name) {
     $('#pane').innerHTML = `<div class="row" style="padding:8px 12px">
         <b>${td.escape(qualified(name))}</b><span class="badge">${obj && obj.TYPE === 'VIEW' ? '檢視表' : '資料表'}</span>
         <span class="muted" style="font-size:12px">${td.escape((obj && obj.COMMENTS) || '')}</span><span class="spacer"></span>
-        <button class="secondary" id="dEdit" title="新增、修改、刪除資料列">✎ 編輯資料</button><button class="secondary" id="dTop">查詢前 100 列</button><button class="ghost" id="dSelect">插入 SELECT</button><button class="ghost" id="dName">插入名稱</button>
+        <button class="secondary" id="dEdit" title="新增、修改、刪除資料列">✎ 編輯資料</button><button class="secondary" id="dTop">查詢前 100 列</button><button class="ghost" id="dDdl" title="逆向工程：產生這個物件的 CREATE 指令">產生 DDL</button><button class="ghost" id="dSelect">插入 SELECT</button><button class="ghost" id="dName">插入名稱</button>
         <button class="ghost" id="dAlter">${obj && obj.TYPE === 'VIEW' ? '編輯檢視表…' : '修改欄位…'}</button><button class="ghost" id="dTrigger">觸發程序…</button>${obj && obj.TYPE === 'VIEW' ? '' : '<button class="ghost" id="dIndex">索引…</button><button class="ghost" id="dDbml">DBML…</button><button class="ghost" id="dDump">傾印…</button>'}</div>
       <table class="grid"><thead><tr><th>#</th><th>欄位</th><th>型別</th><th>可為 NULL</th><th>說明</th></tr></thead><tbody>
       ${cols.map((/** @type {any} */ c) => `<tr><td class="rn">${c.pos}</td><td>${c.pk ? '🔑 ' : ''}${td.escape(c.name)}</td><td><code>${td.escape(c.type)}</code></td><td>${c.nullable ? 'Y' : '<b>N</b>'}</td><td class="muted">${td.escape(c.comments)}</td></tr>`).join('')}
       </tbody></table>`;
     $('#dEdit').onclick = () => openEdit({ table: qualified(name), alias: '', tail: '', binds: null });
+    $('#dDdl').onclick = () => openDdl({ type: obj ? obj.TYPE : 'TABLE', name });
     $('#dTop').onclick = () => queryTop(name);
     bindObjectTools(name, !!(obj && obj.TYPE === 'VIEW'));
     $('#dName').onclick = () => { editor.setRangeText(qualified(name), editor.selectionStart, editor.selectionEnd, 'end'); editor.focus(); };
@@ -847,6 +855,7 @@ $('#objFilter').addEventListener('input', renderObjects);
 $('#objKind').addEventListener('change', renderObjects);
 schemaSel.addEventListener('change', loadObjects);
 $('#refreshObjects').onclick = loadObjects;
+$('#ddlOpen').onclick = () => openDdl(null);
 
 /* ───────── 側欄：已存 SQL ───────── */
 

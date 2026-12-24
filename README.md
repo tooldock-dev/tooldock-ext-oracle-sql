@@ -31,6 +31,14 @@ ToolDock 擴充：連線 Oracle 資料庫並執行 SQL 指令，查詢結果以�
   - 側欄列出目前 schema（也可以切換到其他有權限的 schema）的資料表、檢視表、程序、函式、套件和觸發程序，並顯示筆數、註解與是否無效，可以依種類和名稱篩選。
   - 點擊顯示欄位結構：型別、主鍵、NOT NULL、欄位註解。
   - 雙擊會查詢前 100 列；也可以把 SELECT 範本或名稱插入編輯器。
+- **逆向工程（產生 DDL）**：由資料庫現有的物件反推出 `CREATE` 指令。
+  - 側欄的「產生 DDL…」可以選擇整個 schema 或其中幾個物件；資料表結構畫面的「產生 DDL」只產生那一個。結果可以複製、插入編輯器或存成 `.sql`。
+  - 支援資料表、檢視表、物化檢視表、序號、同義詞、型別、函式、程序、套件、觸發程序。
+  - 依相依關係排序，索引、外鍵、觸發程序、註解排在物件之後，互相參照的資料表也能依序建立。
+  - 選項：索引、觸發程序與註解（預設包含）、授權、加上 schema 名稱、儲存參數。沒有加上 schema 名稱時，參照到其他 schema 的名稱仍會保留；檢視表與 PL/SQL 內文裡寫的 schema 不會更改。
+  - 使用 Oracle 的 `DBMS_METADATA`，只讀取定義，不包含資料，也不影響未提交的交易。其他 schema 的物件需要 `SELECT_CATALOG_ROLE`；無法讀取的物件會列出，其他物件照常產生。
+  - 每種物件第一次產生時，資料庫可能需要十幾秒準備，之後會快很多；過程中可以停止；資料庫沒有回應時，同一個按鈕會變成「強制中斷」。
+  - 需要連同資料一起搬移資料表時，請用「工具 ▾ → 匯出傾印檔」。
 - **SQL 保存**：
   - 用 `⌘/Ctrl + S` 或「儲存目前 SQL」把編輯器內容存成一則有名稱的 SQL，可以搜尋、載入、刪除；同名會覆寫。
   - 可以開啟 `.sql` 檔，或另存為 `.sql` 檔。
@@ -87,6 +95,7 @@ ToolDock 擴充：連線 Oracle 資料庫並執行 SQL 指令，查詢結果以�
 - **傾印檔**：把選取的資料表匯出成 `.sql`（結構、資料或兩者），可用本工具「執行全部」、SQL\*Plus 或 SQLcl 匯入。
   - 使用專用連線讀取同一時間點的資料，不含尚未提交的變更；可以中途取消，不會留下不完整的檔案。
   - 依「資料表 → 資料 → 索引 → 外鍵 → 觸發程序」排列；自動編號會接續到最大值之後。
+  - 不加上 schema 名稱時，只移除來源 schema；外鍵參照到其他 schema 的名稱會保留。
   - 包含 `CLOB`、`BLOB`、`RAW`、時區等型別；不支援的型別（例如 `BFILE`、物件型別）會列出，不會默默略過。
 - **錯誤**：顯示 `ORA-xxxxx` 錯誤代碼與訊息。
 - **交易**：
@@ -182,6 +191,8 @@ npm run build:editor  # 修改 src-ui/ 或升級 @codemirror/*、sql-formatter �
 |---|---|
 | `test/sql-format.test.js` | SQL 排版：綁定變數、註解、PL/SQL 區塊與 `/` 保留，無法解析時保持原樣 |
 | `test/sql-gen.test.js` | 產生 SQL：字面值與跳脫、SELECT／INSERT／DELETE、單一資料表的判斷、編輯變更的指令 |
+| `test/ddl.test.js` | 產生 DDL：移除 schema 名稱、結尾符號、相依排序 |
+| `test/ddl-db.test.js` | 需要資料庫：產生 DDL 後刪除物件，執行產生的指令，再產生一次結果相同 |
 | `test/data-edit.test.js` | 需要資料庫：產生的指令執行後資料與原本相同；資料編輯的更新、刪除、新增、回復與自動提交 |
 | `test/table-share.test.js` | 編輯器查詢結果轉成 `tooldock.table` 的型別與值 |
 | `test/sql-exchange.test.js` | `tooldock.sql` 的解析、分類、型別轉換 |
@@ -191,9 +202,10 @@ npm run build:editor  # 修改 src-ui/ 或升級 @codemirror/*、sql-formatter �
 | `test/db-connection.test.js` | 需要資料庫：停止、強制中斷、取消連線、輸出參數、編譯錯誤 |
 | `test/db-wizard.test.js` | 需要資料庫：精靈的 SQL 實際執行、DBML |
 | `test/db-dump.test.js` | 需要資料庫：匯出後刪除再匯入，內容與結構相同 |
+| `test/db-dump-schema.test.js` | 需要資料庫與第二個帳號（`ORACLE_TEST_USER2`、`ORACLE_TEST_PASSWORD2`，需要建立資料表的權限）：傾印保留跨 schema 的外鍵 |
 | `test/db-plsql.test.js` | 需要資料庫與 `DEBUG CONNECT SESSION` 權限：PL/SQL 執行與偵錯 |
 
-需要資料庫的測試會連到真正的 Oracle，沒有設定下面的環境變數時會略過。測試會建立名稱以 `TDX_T_`、`TDX_X_`、`TDX_E_`、`TDX_Z_` 開頭的暫時物件，結束時刪除：
+需要資料庫的測試會連到真正的 Oracle，沒有設定下面的環境變數時會略過。測試會建立名稱以 `TDX_T_`、`TDX_X_`、`TDX_E_`、`TDX_D_`、`TDX_Z_` 開頭的暫時物件，結束時刪除。`test/ddl-db.test.js` 的帳號另外需要建立檢視表、物化檢視表、序號、觸發程序、程序、型別、同義詞的權限：
 
 ```bash
 ORACLE_TEST_CONNECT=localhost:1521/FREEPDB1 ORACLE_TEST_USER=tdx_test ORACLE_TEST_PASSWORD=… npm test

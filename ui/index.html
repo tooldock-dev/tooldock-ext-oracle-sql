@@ -129,6 +129,13 @@
     #sxCols label { display: flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--fg); overflow: hidden; white-space: nowrap; }
     #sxCols label.off { opacity: .45; }
 
+    #dxTypes { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 8px; font-size: 12.5px; }
+    #dxTypes label, #dxOpts label { display: flex; gap: 4px; align-items: center; color: var(--fg); }
+    #dxOpts { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 10px; font-size: 12.5px; }
+    #dxList { height: 180px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; padding: 4px 10px; font-size: 12.5px; }
+    #dxList label { display: flex; gap: 6px; align-items: center; color: var(--fg); padding: 1px 0; }
+    #dxList .t { margin-left: auto; color: var(--fg-faint); font-size: 11px; }
+
     /* ── 資料交換：其他工具分享的 SQL ── */
     #sideTabs .count { display: inline-block; min-width: 16px; padding: 0 4px; margin-left: 4px; border-radius: 8px; background: var(--accent); color: #fff; font-size: 10px; line-height: 16px; }
     #sideTabs .count[hidden] { display: none; }
@@ -227,7 +234,7 @@
     <div id="sideTabs"><button class="on" data-pane="objects">物件</button><button data-pane="snippets">已存 SQL</button><button data-pane="imports" id="importsTab" title="其他工具分享的 SQL（tooldock.sql）">匯入<span class="count" id="importCount" hidden></span></button></div>
 
     <div class="sidePane" id="pane-objects">
-      <div class="sideBar"><select id="schema" title="Schema"></select><button class="ghost" id="refreshObjects" title="重新整理">⟳</button></div>
+      <div class="sideBar"><select id="schema" title="Schema"></select><button class="ghost" id="refreshObjects" title="重新整理">⟳</button><button class="ghost" id="ddlOpen" title="逆向工程：由這個 schema 的物件產生 CREATE 指令（DDL）">產生 DDL…</button></div>
       <div class="sideBar" style="padding-top:0"><select id="objKind" title="物件種類" style="flex:0 0 92px"><option value="">全部</option><option value="TABLE">資料表</option><option value="VIEW">檢視表</option><option value="PROCEDURE,FUNCTION,PACKAGE">PL/SQL</option><option value="TRIGGER">觸發程序</option></select><input id="objFilter" placeholder="篩選名稱 / 說明"></div>
       <div class="list" id="objList"><div class="sideEmpty">連線後顯示資料表</div></div>
     </div>
@@ -375,6 +382,33 @@
     </div>
   </dialog>
 
+  <!-- 逆向工程：由資料庫物件產生 DDL -->
+  <dialog id="dxDlg" class="wide">
+    <h2>產生 DDL：<span id="dxSchema"></span></h2>
+    <div id="dxTypes"></div>
+    <div class="row" style="margin-bottom:6px">
+      <input id="dxFilter" placeholder="篩選名稱" aria-label="篩選名稱" autocomplete="off" spellcheck="false" style="flex:1">
+      <button type="button" class="ghost" id="dxAll">全選</button><button type="button" class="ghost" id="dxNone">全不選</button>
+    </div>
+    <div id="dxList"></div>
+    <div id="dxOpts">
+      <label title="索引、物化檢視表記錄、觸發程序與註解。主鍵、檢查約束與外鍵一定會包含"><input type="checkbox" id="dxRelated" checked>索引、觸發程序與註解</label>
+      <label title="GRANT 指令"><input type="checkbox" id="dxGrants">授權</label>
+      <label title="在名稱前面加上 schema；不勾選時可以在其他 schema 執行"><input type="checkbox" id="dxWithSchema">加上 schema 名稱</label>
+      <label title="TABLESPACE、STORAGE、PCTFREE 等"><input type="checkbox" id="dxStorage">儲存參數</label>
+    </div>
+    <textarea class="sqlPreview" id="dxOut" readonly aria-label="產生的 DDL"></textarea>
+    <div class="warn" id="dxWarn" style="font-size:12px;margin:6px 0;white-space:pre-line;max-height:90px;overflow:auto"></div>
+    <div class="row" style="justify-content:flex-end">
+      <span class="muted" id="dxStatus" style="font-size:12px;margin-right:auto"></span>
+      <button type="button" class="secondary" id="dxClose">關閉</button>
+      <button type="button" class="secondary" id="dxSave">存成 .sql</button>
+      <button type="button" class="secondary" id="dxInsert">插入編輯器</button>
+      <button type="button" class="secondary" id="dxCopy">複製</button>
+      <button type="button" id="dxRun">產生</button>
+    </div>
+  </dialog>
+
   <!-- 資料編輯：確認要執行的指令 -->
   <dialog id="edDlg" class="wide">
     <h2>確認變更</h2>
@@ -390,6 +424,7 @@
   <script src="tooldock://sdk/ui-sdk.js"></script>
   <script src="vendor/sql-editor.js"></script>
   <script src="sql-export.js"></script>
+  <script src="ddl-export.js"></script>
   <script src="data-edit.js"></script>
   <script src="app.js"></script>
   <script src="exchange.js"></script>

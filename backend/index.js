@@ -15,6 +15,7 @@ const { columnType, fetchTypeHandler, normalizeDecimal } = require('./exchange-e
 const { toTable } = require('./table-share');
 const { destroy, closeOrDestroy } = require('./conn-util');
 const sqlGen = require('./sql-gen');
+const ddlExport = require('./ddl-export');
 
 oracledb.fetchAsString = [oracledb.CLOB, oracledb.NCLOB];
 
@@ -773,6 +774,29 @@ exports.activate = (ctx) => {
       if (autoCommit) { await conn.commit(); s.pending = false; }
     });
     return { count: list.length, committed: autoCommit, state: state() };
+  });
+
+  /* ───────── 逆向工程：由現有物件產生 DDL ───────── */
+
+  /** @param {import('oracledb').Connection} conn @returns {import('./ddl-export').Query} */
+  const dictQuery = (conn) => async (sql, binds) => /** @type {any} */ (await conn.execute(sql, binds, { outFormat: oracledb.OUT_FORMAT_OBJECT, maxRows: 0 })).rows;
+
+  ctx.ui.handle('ddlObjects', async ({ sid, owner }) => {
+    const s = session(sid);
+    return exclusive(s, () => ddlExport.listDdlObjects(dictQuery(s.conn), String(owner || '')));
+  });
+
+  /** 產生期間以 ddlProgress 事件回報進度；可用 cancel 停止、forceStop 強制中斷 */
+  ctx.ui.handle('generateDdl', async ({ sid, owner, objects, options }) => {
+    const s = session(sid);
+    return exclusive(s, async () => {
+      const { conn } = s; // 強制中斷後重新連線會換掉 s.conn：不可接著在新連線上產生
+      return ddlExport.generateDdl({
+        conn, query: dictQuery(conn), owner: String(owner || ''), objects, options,
+        isCancelled: () => s.stopRequested || s.forced,
+        onProgress: (done, total) => ctx.ui.emit('ddlProgress', { sid: s.id, done, total }),
+      }).catch((err) => { throw s.stopRequested || s.forced ? new Error('已停止產生') : err; }); // 準備階段的查詢被停止時是 ORA-01013
+    });
   });
 
   /* ───────── SQL 保存 ───────── */

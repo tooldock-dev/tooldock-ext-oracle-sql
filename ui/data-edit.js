@@ -268,8 +268,8 @@ let edBusy = false;
 /** 依執行狀態更新對話框的按鈕（連線狀態改變時由 app.js 呼叫） */
 function updateEditDialog() {
   const b = btn('#edCancel');
-  b.textContent = edBusy ? $('#cancelBtn').textContent : '取消';
-  b.disabled = edBusy && btn('#cancelBtn').disabled;
+  b.textContent = edBusy ? stopLabel(edPending && edPending.sid) : '取消';
+  b.disabled = edBusy && !ui.state.sessions.some((x) => x.id === edPending?.sid && x.running);
 }
 
 /** @param {EditState} r */
@@ -294,7 +294,7 @@ async function saveEdit(r) {
 }
 
 document.getElementById('edDlg')?.addEventListener('close', () => { edPending = null; });
-/** @type {any} */ (document.getElementById('edCancel')).onclick = () => { if (edBusy) btn('#cancelBtn').click(); else /** @type {HTMLDialogElement} */ ($('#edDlg')).close(); };
+/** @type {any} */ (document.getElementById('edCancel')).onclick = () => { if (edBusy) stopSession(edPending && edPending.sid); else /** @type {HTMLDialogElement} */ ($('#edDlg')).close(); };
 document.getElementById('edDlg')?.addEventListener('cancel', (e) => { if (edBusy) e.preventDefault(); }); // 寫入期間 Esc 不關閉
 /** @type {any} */ (document.getElementById('edCopy')).onclick = async () => {
   if (!edPending) return;
