@@ -13,6 +13,7 @@ const oracledb = require('oracledb');
 const { splitSql, statementAt, bindNames } = require('./sql-split');
 const { columnType } = require('./exchange-exec');
 const { toTable } = require('./table-share');
+const { destroy, closeOrDestroy } = require('./conn-util');
 
 oracledb.fetchAsString = [oracledb.CLOB, oracledb.NCLOB];
 
@@ -23,7 +24,7 @@ oracledb.fetchAsString = [oracledb.CLOB, oracledb.NCLOB];
 /**
  * @typedef {{
  *   id: string, seq: number, profile: Profile, conn: import('oracledb').Connection,
- *   pending: boolean, running: boolean,
+ *   pending: boolean, running: boolean, stopping: boolean, stopRequested: boolean, forced: boolean, serverSession: string | null,
  *   dbName: string, schema: string, serverVersion: string, connectedAt: number
  * }} Session
  */
@@ -38,12 +39,22 @@ let exchangeApi = null;
 const sessions = new Map();
 /** @type {Set<string>} 正在建立中的連線 id，計入上限，避免同時按多次超過 */
 const connecting = new Set();
+/** @type {Map<string, Set<() => void>>} 正在建立中的連線：連線設定 id → 取消 */
+const connectAborts = new Map();
+/** @type {WeakMap<Session, string>} 只留在記憶體，供同一條連線另開專用連線（偵錯、傾印、強制中斷後重連） */
+const passwords = new WeakMap();
+/** @type {ReturnType<typeof import('./tools').setup> | null} */
+let toolsApi = null;
 
-/** 關閉一條連線：pending 時依 commit 決定提交或回滾 @param {Session} s @param {boolean} [commit] */
+/**
+ * 關閉一條連線。commit 時先提交，失敗就丟出錯誤並保留連線；否則回滾。
+ * 資料庫沒有回應時，5 秒後直接切斷，不會一直卡住。
+ * @param {Session} s @param {boolean} [commit]
+ */
 async function closeSession(s, commit = false) {
+  if (commit && s.pending) { await s.conn.commit(); s.pending = false; }
   sessions.delete(s.id);
-  if (s.pending) { if (commit) await s.conn.commit(); else await s.conn.rollback(); }
-  await s.conn.close();
+  if (s.running) destroy(s.conn); else await closeOrDestroy(s.conn);
 }
 
 /** @param {import('tooldock-types').ExtensionContext} ctx */
@@ -64,7 +75,7 @@ exports.activate = (ctx) => {
 
   /** @param {Session} s */
   const publicSession = (s) => ({
-    id: s.id, seq: s.seq, profile: s.profile, pending: s.pending, running: s.running,
+    id: s.id, seq: s.seq, profile: s.profile, pending: s.pending, running: s.running, stopping: s.stopping,
     dbName: s.dbName, schema: s.schema, serverVersion: s.serverVersion, connectedAt: s.connectedAt,
   });
 
@@ -110,17 +121,57 @@ exports.activate = (ctx) => {
   async function disconnect(sid, { commit = false } = {}) {
     const s = sessions.get(sid);
     if (!s) return;
-    try {
-      await closeSession(s, commit);
-    } catch (err) {
-      ctx.log.warn(`中斷連線 ${sessName(s)} 時發生錯誤：${err instanceof Error ? err.message : err}`);
-    }
+    await closeSession(s, commit);
     ctx.log.info(`已中斷連線 ${sessName(s)}（${label(s.profile)}）`);
     emit();
   }
 
   async function disconnectAll() {
-    for (const id of [...sessions.keys()]) await disconnect(id);
+    await Promise.all([...sessions.keys()].map((id) => disconnect(id)));
+  }
+
+  /** @param {Profile} p @param {string} password */
+  const openConnection = (p, password) => oracledb.getConnection({ user: p.user, password, connectString: connectString(p) });
+
+  /** 用同一條連線的帳號另開專用連線（同一個 schema），用完由呼叫端關閉 @param {Session} s */
+  async function openExtra(s) {
+    const pw = passwords.get(s);
+    if (pw === undefined) throw new Error('請重新連線後再試');
+    const c = await openConnection(s.profile, pw);
+    try {
+      c.callTimeout = 0;
+      if (s.schema && s.schema !== s.profile.user.toUpperCase()) c.currentSchema = s.schema;
+      return c;
+    } catch (err) { destroy(c); throw err; }
+  }
+
+  /** 連線的初始設定；回傳資料庫資訊 @param {import('oracledb').Connection} c */
+  async function initConnection(c) {
+    c.callTimeout = Math.max(1, Number(setting('callTimeoutSeconds', 60))) * 1000;
+    await c.execute('BEGIN DBMS_OUTPUT.ENABLE(NULL); END;');
+    const row = /** @type {any} */ (await c.execute("SELECT SYS_CONTEXT('USERENV','DB_NAME'), SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), SYS_CONTEXT('USERENV','SID'), SYS_CONTEXT('USERENV','INSTANCE') FROM DUAL")).rows[0];
+    // 強制中斷時用來終止資料庫端的工作階段；序號取自驅動程式，SID 對得上才採用
+    const impl = /** @type {any} */ (c)._impl || {};
+    const serverSession = String(impl.sessionID) === String(row[2]) && Number.isInteger(impl.serialNum) ? `${row[2]},${impl.serialNum},@${row[3]}` : null;
+    return { dbName: row[0], schema: row[1], serverSession };
+  }
+
+  /**
+   * 強制中斷後，嘗試終止資料庫端仍在執行的工作（需要 ALTER SYSTEM 權限；沒有權限時資料庫會在指令結束後自行回滾）
+   * @param {Session} s @param {string | null} target
+   */
+  async function killServerSession(s, target) {
+    if (!target || !/^\d+,\d+,@\d+$/.test(target)) return false;
+    let c = null;
+    try {
+      c = await openExtra(s);
+      c.callTimeout = 10000;
+      await c.execute(`ALTER SYSTEM KILL SESSION '${target}' IMMEDIATE`);
+      return true;
+    } catch (err) {
+      ctx.log.info(`無法終止資料庫端的工作階段 ${target}：${err instanceof Error ? err.message.split('\n')[0] : err}`);
+      return false;
+    } finally { if (c) await closeOrDestroy(c); }
   }
 
   /** @param {any} v */
@@ -132,6 +183,7 @@ exports.activate = (ctx) => {
       return `${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())} ${p(v.getHours())}:${p(v.getMinutes())}:${p(v.getSeconds())}`;
     }
     if (Buffer.isBuffer(v)) return v.length <= 32 ? `0x${v.toString('hex').toUpperCase()}` : `<BLOB ${v.length} bytes>`;
+    if (typeof v.getData === 'function') return `<${v.type === oracledb.DB_TYPE_BFILE ? 'BFILE' : `BLOB ${v.length} bytes`}>`; // 不為了顯示而讀取整個 LOB
     if (typeof v === 'object') return JSON.stringify(v);
     return v;
   }
@@ -148,6 +200,19 @@ exports.activate = (ctx) => {
       lines.push(r.outBinds.ln ?? '');
     }
     return lines;
+  }
+
+  /** CREATE 程序 / 觸發程序 / 檢視表之後讀取編譯錯誤（建立本身會成功，但物件無效） @param {import('oracledb').Connection} conn @param {string} sql */
+  async function readCompileErrors(conn, sql) {
+    const m = /^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NO\s+)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(PACKAGE\s+BODY|TYPE\s+BODY|PACKAGE|TYPE|PROCEDURE|FUNCTION|TRIGGER|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:("[^"]+"|[\w$#]+)\s*\.\s*)?("[^"]+"|[\w$#]+)/i.exec(sql);
+    if (!m) return [];
+    const dict = (/** @type {string} */ x) => (x.startsWith('"') ? x.slice(1, -1) : x.toUpperCase());
+    try {
+      const r = /** @type {any} */ (await conn.execute(`SELECT line, position, text FROM all_errors
+        WHERE owner = NVL(:o, SYS_CONTEXT('USERENV','CURRENT_SCHEMA')) AND name = :n AND type = :t AND attribute = 'ERROR' ORDER BY sequence`,
+      { o: m[2] ? dict(m[2]) : null, n: dict(m[3]), t: m[1].toUpperCase().replace(/\s+/g, ' ') }));
+      return r.rows.map((/** @type {any[]} */ x) => ({ line: x[0], pos: x[1], text: x[2] }));
+    } catch { return []; }
   }
 
   /* ───────── 綁定變數 ───────── */
@@ -174,14 +239,18 @@ exports.activate = (ctx) => {
     return { val: raw, type: oracledb.STRING };
   }
 
-  /** @param {string} sql @param {Record<string, BindValue>} values */
-  function bindsFor(sql, values) {
+  /**
+   * @param {string} sql @param {Record<string, BindValue>} values
+   * @param {boolean} [inout] PL/SQL 區塊：參數也可以接收輸出（OUT / IN OUT）
+   */
+  function bindsFor(sql, values, inout = false) {
     /** @type {Record<string, any>} */
     const out = {};
     for (const name of bindNames(sql)) {
       const v = values[name.toUpperCase()];
       if (!v) throw new Error(`缺少參數 :${name}`);
       out[name] = toBind(name, v);
+      if (inout) Object.assign(out[name], { dir: oracledb.BIND_INOUT }, out[name].type === oracledb.STRING ? { maxSize: 32767 } : {});
     }
     return out;
   }
@@ -197,7 +266,7 @@ exports.activate = (ctx) => {
     const t0 = Date.now();
     const keyword = ((stmt.sql.match(/^\s*(\w+)/) || [])[1] || '').toUpperCase();
     try {
-      const binds = bindsFor(stmt.sql, values);
+      const binds = bindsFor(stmt.sql, values, ['BEGIN', 'DECLARE'].includes(keyword));
       const r = /** @type {any} */ (await conn.execute(stmt.sql, binds, {
         maxRows: opt.maxRows + 1,
         autoCommit: opt.autoCommit,
@@ -205,7 +274,12 @@ exports.activate = (ctx) => {
       }));
       const ms = Date.now() - t0;
       const output = await readDbmsOutput(conn);
-      const bound = Object.keys(binds).map((k) => ({ name: k, value: cell(binds[k].val) }));
+      const bound = Object.keys(binds).map((k) => {
+        const value = cell(binds[k].val);
+        const after = r.outBinds ? cell(r.outBinds[k]) : value;
+        return { name: k, value, ...(after !== value ? { out: after } : {}) };
+      });
+      const compileErrors = await readCompileErrors(conn, stmt.sql);
       if (r.metaData) {
         const truncated = r.rows.length > opt.maxRows;
         const raw = truncated ? r.rows.slice(0, opt.maxRows) : r.rows;
@@ -219,10 +293,17 @@ exports.activate = (ctx) => {
       else if (['COMMIT', 'ROLLBACK'].includes(keyword)) s.pending = false;
       else if (['BEGIN', 'DECLARE'].includes(keyword)) { if (!opt.autoCommit) s.pending = true; } // 匿名區塊可能含 DML
       else if (!['SAVEPOINT', 'SET', 'LOCK'].includes(keyword)) s.pending = false; // DDL（含 CREATE PROCEDURE 等）會隱含提交
-      return { ok: true, kind: dml ? 'dml' : stmt.plsql ? 'plsql' : 'other', sql: stmt.sql, ms, rowsAffected: r.rowsAffected ?? null, output, bound };
+      return { ok: true, kind: dml ? 'dml' : stmt.plsql ? 'plsql' : 'other', sql: stmt.sql, ms, rowsAffected: r.rowsAffected ?? null, output, bound, compileErrors };
     } catch (e) {
       const err = /** @type {any} */ (e);
-      return { ok: false, sql: stmt.sql, ms: Date.now() - t0, error: err.message, code: err.errorNum ? `ORA-${String(err.errorNum).padStart(5, '0')}` : err.code || null };
+      const ms = Date.now() - t0;
+      if (s.forced) return { ok: false, sql: stmt.sql, ms, error: '已強制中斷連線，未提交的交易會由資料庫回滾', code: '已中斷' };
+      if (!conn.isHealthy()) {
+        if (sessions.get(s.id) === s) sessions.delete(s.id); // 連線已斷：不再顯示為已連線
+        conn.close({ drop: true }).catch(() => {});
+        return { ok: false, sql: stmt.sql, ms, error: `連線已中斷，請重新連線（未提交的交易已回滾）\n${err.message}`, code: '連線中斷' };
+      }
+      return { ok: false, sql: stmt.sql, ms, error: s.stopRequested && err.errorNum === 1013 ? `已停止執行\n${err.message}` : err.message, code: err.errorNum ? `ORA-${String(err.errorNum).padStart(5, '0')}` : err.code || null };
     }
   }
 
@@ -313,30 +394,42 @@ exports.activate = (ctx) => {
     }
     const t0 = Date.now();
     let c;
+    let cancelled = false;
+    const aborts = connectAborts.get(id) || new Set();
+    connectAborts.set(id, aborts);
+    /** @type {() => void} */ let abort = () => {};
     try {
-      c = await oracledb.getConnection({ user: p.user, password: String(pw), connectString: connectString(p) });
+      const pending = openConnection(p, String(pw));
+      const stop = new Promise((resolve) => { abort = () => { cancelled = true; resolve(null); }; });
+      aborts.add(abort);
+      c = /** @type {import('oracledb').Connection} */ (await Promise.race([pending, stop]));
+      if (cancelled) {
+        pending.then((late) => closeOrDestroy(late), () => {}); // 取消後才連上的連線直接關閉
+        ctx.log.info(`已取消連線「${p.name}」`);
+        return { cancelled: true };
+      }
     } catch (e) {
       const err = /** @type {any} */ (e);
       // 記住的密碼已失效（例如已變更），請使用者重新輸入
       if (fromSaved && err.errorNum === 1017) return { needPassword: true, reason: '記住的密碼已無法登入，請重新輸入' };
       throw err;
+    } finally {
+      aborts.delete(abort);
     }
-    /** @type {any} */
     let info;
     try {
-      c.callTimeout = Math.max(1, Number(setting('callTimeoutSeconds', 60))) * 1000;
-      await c.execute('BEGIN DBMS_OUTPUT.ENABLE(NULL); END;');
-      info = await c.execute("SELECT SYS_CONTEXT('USERENV','DB_NAME'), SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM DUAL");
+      info = await initConnection(c);
     } catch (err) {
       await c.close().catch(() => {});
       throw err;
     }
     /** @type {Session} */
     const s = {
-      id: sid, seq, profile: p, conn: c, pending: false, running: false,
-      dbName: info.rows[0][0], schema: info.rows[0][1], serverVersion: c.oracleServerVersionString, connectedAt: Date.now(),
+      id: sid, seq, profile: p, conn: c, pending: false, running: false, stopping: false, stopRequested: false, forced: false,
+      serverSession: info.serverSession, dbName: info.dbName, schema: info.schema, serverVersion: c.oracleServerVersionString, connectedAt: Date.now(),
     };
     sessions.set(sid, s);
+    passwords.set(s, String(pw));
 
     // 連線已建立：記住密碼失敗只提示，不影響連線
     let rememberError = null;
@@ -358,6 +451,10 @@ exports.activate = (ctx) => {
     return { ...state(), session: publicSession(s), savedPasswords: savedPasswordIds(), rememberError };
   }
 
+  /** 取消正在建立的連線（主機沒有回應時不必等到逾時） */
+  ctx.ui.handle('cancelConnect', (id) => { for (const abort of connectAborts.get(String(id)) || []) abort(); return true; });
+
+  ctx.ui.handle('disconnectAll', async () => { await disconnectAll(); return state(); });
   ctx.ui.handle('disconnect', async (sid, opts) => { await disconnect(String(sid || ''), opts || {}); return state(); });
 
   /* ───────── 執行 ───────── */
@@ -389,6 +486,9 @@ exports.activate = (ctx) => {
 
     const opt = { maxRows: Math.max(1, Number(setting('maxRows', 500))), autoCommit: !!setting('autoCommit', false) };
     s.running = true;
+    s.stopping = false;
+    s.stopRequested = false;
+    s.forced = false;
     emit();
     const results = [];
     try {
@@ -396,20 +496,55 @@ exports.activate = (ctx) => {
         const r = await runOne(s, stmt, opt, values);
         results.push(r);
         if (!r.ok) break; // 腳本遇到錯誤即停止
+        if (s.stopRequested) break; // 停止要求剛好落在兩句之間
       }
     } finally {
       s.running = false;
+      s.stopping = false;
       const entry = list.map((s) => s.sql).join(';\n');
       ctx.storage.set('history', [entry, ...ctx.storage.get('history', []).filter((/** @type {string} */ h) => h !== entry)].slice(0, 50));
       emit();
     }
-    return { results, state: state(), executed: results.length, total: list.length, range: list.length === 1 ? { start: list[0].start, end: list[0].end } : null };
+    return { results, state: state(), executed: results.length, total: list.length, stopped: s.stopRequested, range: list.length === 1 ? { start: list[0].start, end: list[0].end } : null };
   });
 
-  ctx.ui.handle('cancel', async (sid) => {
+  /** 停止：請資料庫中斷目前的指令，連線與交易保留。不等資料庫回應，沒有回應時可改用強制中斷 */
+  ctx.ui.handle('cancel', (sid) => {
     const s = sessions.get(String(sid || ''));
-    if (s && s.running) await s.conn.break();
-    return true;
+    if (s && s.running) {
+      s.stopRequested = true;
+      s.stopping = true;
+      s.conn.break().catch((err) => ctx.log.warn(`停止指令失敗：${err.message}`));
+      emit();
+    }
+    return state();
+  });
+
+  /**
+   * 強制中斷：直接切斷連線，不等資料庫回應；未提交的交易會回滾。
+   * reconnect 時用同一組帳號重新連線，保留分頁與工作區。
+   */
+  ctx.ui.handle('forceStop', async (sid, opts) => {
+    const s = session(sid);
+    const { conn, serverSession } = s;
+    s.forced = true;
+    destroy(conn);
+    s.pending = false;
+    ctx.log.warn(`已強制中斷 ${sessName(s)}（${label(s.profile)}）`);
+    killServerSession(s, serverSession).then((ok) => { if (ok) ctx.log.info(`已終止資料庫端的工作階段 ${serverSession}`); }); // 背景處理，不讓畫面等待
+    let reconnected = false;
+    /** @type {string | null} */ let error = null;
+    if (opts && opts.reconnect) {
+      try {
+        const c = await openConnection(s.profile, passwords.get(s) || '');
+        try { Object.assign(s, await initConnection(c)); } catch (err) { destroy(c); throw err; }
+        s.conn = c;
+        reconnected = true;
+      } catch (err) { error = err instanceof Error ? err.message : String(err); }
+    }
+    if (!reconnected && sessions.get(s.id) === s) sessions.delete(s.id);
+    emit();
+    return { state: state(), reconnected, error };
   });
 
   ctx.ui.handle('commit', async (sid) => { const s = session(sid); await s.conn.commit(); s.pending = false; emit(); return state(); });
@@ -430,7 +565,7 @@ exports.activate = (ctx) => {
     const own = (await meta(sid, "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AS S FROM DUAL"))[0].S;
     let rows = [];
     try {
-      rows = await meta(sid, "SELECT DISTINCT owner AS S FROM all_objects WHERE object_type IN ('TABLE','VIEW') AND owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N') ORDER BY 1");
+      rows = await meta(sid, "SELECT DISTINCT owner AS S FROM all_objects WHERE object_type IN ('TABLE','VIEW','PROCEDURE','FUNCTION','PACKAGE') AND owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N') ORDER BY 1");
     } catch {
       rows = []; // 舊版資料庫沒有 oracle_maintained 欄位
     }
@@ -439,11 +574,11 @@ exports.activate = (ctx) => {
   });
 
   ctx.ui.handle('listObjects', async ({ sid, owner }) => meta(sid, `
-    SELECT o.object_name AS name, o.object_type AS type, t.num_rows AS num_rows, c.comments AS comments
+    SELECT o.object_name AS name, o.object_type AS type, o.status AS status, t.num_rows AS num_rows, c.comments AS comments
     FROM all_objects o
-    LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name
-    LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
-    WHERE o.owner = :owner AND o.object_type IN ('TABLE', 'VIEW') AND o.object_name NOT LIKE 'BIN$%'
+    LEFT JOIN all_tables t ON o.object_type = 'TABLE' AND t.owner = o.owner AND t.table_name = o.object_name
+    LEFT JOIN all_tab_comments c ON o.object_type IN ('TABLE', 'VIEW') AND c.owner = o.owner AND c.table_name = o.object_name
+    WHERE o.owner = :owner AND o.object_type IN ('TABLE', 'VIEW', 'PROCEDURE', 'FUNCTION', 'PACKAGE', 'TRIGGER') AND o.object_name NOT LIKE 'BIN$%'
     ORDER BY o.object_type, o.object_name`, { owner: String(owner || '').toUpperCase() }));
 
   ctx.ui.handle('describe', async ({ sid, owner, name }) => {
@@ -463,6 +598,12 @@ exports.activate = (ctx) => {
       else if (type === 'RAW') type += `(${r.LEN})`;
       return { pos: r.POS, name: r.NAME, type, nullable: r.NULLABLE === 'Y', pk: r.PK === 'Y', comments: r.COMMENTS || '' };
     });
+  });
+
+  /* ───────── 精靈、PL/SQL、DBML、傾印 ───────── */
+
+  toolsApi = require('./tools').setup(ctx, {
+    session, openExtra, readDbmsOutput, cell, emit, drop: (s) => { if (sessions.get(s.id) === s) sessions.delete(s.id); },
   });
 
   /* ───────── SQL 保存 ───────── */
@@ -557,6 +698,7 @@ exports.importSql = (_ctx, pkg, info) => {
  * @param {import('tooldock-types').ExtensionContext} ctx
  */
 exports.onBeforeQuit = async (ctx) => {
+  if (toolsApi) await toolsApi.dispose();
   for (const s of [...sessions.values()]) {
     if (s.pending) ctx.log.warn(`平台結束：「${s.profile.name}」未提交的交易已回滾`);
     try { await closeSession(s, false); } catch { /* 忽略 */ }
@@ -564,6 +706,8 @@ exports.onBeforeQuit = async (ctx) => {
 };
 
 exports.deactivate = async () => {
-  await Promise.all([...sessions.values()].map((s) => closeSession({ ...s, pending: true }, false).catch(() => {})));
+  if (toolsApi) await toolsApi.dispose();
+  toolsApi = null;
+  await Promise.all([...sessions.values()].map((s) => closeSession(s, false).catch(() => {})));
   sessions.clear();
 };

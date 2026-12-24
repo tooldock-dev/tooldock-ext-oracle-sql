@@ -31,10 +31,10 @@ const autoCommit = $('#autoCommit');
 const schemaSel = $('#schema');
 
 /** @typedef {{ id: string, name: string, host: string, port: number, serviceName: string, user: string, connectString?: string }} Profile */
-/** @typedef {{ id: string, seq: number, profile: Profile, pending: boolean, running: boolean, dbName: string, schema: string, serverVersion: string }} Session */
+/** @typedef {{ id: string, seq: number, profile: Profile, pending: boolean, running: boolean, stopping: boolean, dbName: string, schema: string, serverVersion: string }} Session */
 /** @typedef {{ sessions: Session[], maxSessions: number, autoCommit: boolean, maxRows: number }} State */
 /** @typedef {{ id: string, name: string, sql: string, updatedAt: number }} Snippet */
-/** @typedef {{ NAME: string, TYPE: string, NUM_ROWS: number | null, COMMENTS: string | null }} DbObject */
+/** @typedef {{ NAME: string, TYPE: string, NUM_ROWS: number | null, COMMENTS: string | null, STATUS: string }} DbObject */
 /**
  * 每條連線各自的工作區：切換連線時保存 / 還原
  * @typedef {{ sql: string, sel: [number, number], results: any[], active: number, objects: DbObject[], schemas: string[], currentSchema: string, schema: string, selectedObject: string, foot: string, loadedSnippet: Snippet | null }} Workspace
@@ -55,6 +55,7 @@ const ui = {
   currentSchema: '',
   selectedObject: '',
   /** @type {Snippet | null} */ loadedSnippet: null,
+  /** @type {Profile | null} 正在建立的連線 */ connecting: null,
 };
 /** @type {Map<string, Workspace>} */
 const workspaces = new Map();
@@ -110,6 +111,9 @@ function applyActive() {
   btn('#runBtn').disabled = !s || s.running;
   btn('#runAllBtn').disabled = !s || s.running;
   btn('#cancelBtn').disabled = !(s && s.running);
+  // 已送出停止但資料庫還沒回應：同一個按鈕改成強制中斷
+  btn('#cancelBtn').textContent = s && s.stopping ? '■ 強制中斷' : '■ 停止';
+  btn('#cancelBtn').title = s && s.stopping ? '資料庫還沒有回應停止要求；可以直接切斷連線' : '停止目前的指令，連線與交易保留';
   btn('#commitBtn').disabled = !(s && s.pending);
   btn('#rollbackBtn').disabled = !(s && s.pending);
   autoCommit.checked = st.autoCommit;
@@ -119,21 +123,23 @@ function applyActive() {
   const onSelected = !!(s && s.profile.id === selected);
   const full = st.sessions.length >= st.maxSessions;
   $('#connectBtn').textContent = selectedOpen ? (onSelected ? '已連線' : '切換') : '連線';
-  btn('#connectBtn').disabled = onSelected || (!selectedOpen && full && ui.profiles.length > 0);
+  btn('#connectBtn').disabled = !!ui.connecting || onSelected || (!selectedOpen && full && ui.profiles.length > 0);
   btn('#connectBtn').title = !selectedOpen && full
     ? `已達 ${st.maxSessions} 條連線上限，請先中斷其中一條`
     : `開啟這組連線；已開啟時切換過去（最多同時 ${st.maxSessions} 條）`;
   // 這組設定已開啟時，可以再開一條（各自獨立的交易與工作區）
   btn('#connectNewBtn').hidden = !selectedOpen;
-  btn('#connectNewBtn').disabled = full;
+  btn('#connectNewBtn').disabled = full || !!ui.connecting;
   btn('#connectNewBtn').title = full
     ? `已達 ${st.maxSessions} 條連線上限，請先中斷其中一條`
     : '用同一組連線設定再開一條連線：交易、編輯器與查詢結果都和原本的分開';
 
-  $('#connInfo').innerHTML = s
+  if (ui.connecting) {
+    $('#connInfo').innerHTML = `<button class="ghost" id="connCancel" title="不再等待這次連線">取消連線</button> <span class="badge info">連線到「${td.escape(ui.connecting.name)}」中…</span>`;
+  } else $('#connInfo').innerHTML = s
     ? `<span class="badge ok">${td.escape(sessName(s))}</span> ${td.escape(target(s.profile))}${s.pending ? ' <span class="badge warn">有未提交的交易</span>' : ''}`
     : st.sessions.length ? '' : '<span class="badge">未連線</span>';
-  $('#footRight').textContent = s && s.running ? '執行中…' : `最多顯示 ${st.maxRows} 列　${st.autoCommit ? '自動提交' : '手動提交'}`;
+  $('#footRight').textContent = s && s.running ? (s.stopping ? '正在停止…' : '執行中…') : `最多顯示 ${st.maxRows} 列　${st.autoCommit ? '自動提交' : '手動提交'}`;
 }
 
 function renderSessions() {
@@ -145,12 +151,13 @@ function renderSessions() {
     const tip = `${target(s.profile)}${s.pending ? '\n有未提交的交易' : ''}${s.running ? '\n執行中' : ''}\n⌘/Ctrl + ${i + 1} 切換`;
     return `<button class="sess ${s.id === ui.activeSid ? 'on' : ''}" data-sid="${td.escape(s.id)}" title="${td.escape(tip)}">
       <span class="dot ${dot}"></span>${td.escape(sessName(s))}<span class="x" data-close="${td.escape(s.id)}" title="中斷這條連線">×</span></button>`;
-  }).join('') + `<span id="sessCount">${list.length} / ${ui.state.maxSessions} 條連線</span>`;
+  }).join('') + `<span id="sessCount">${list.length} / ${ui.state.maxSessions} 條連線${list.length > 1 ? ' <button class="ghost" id="closeAll">全部中斷</button>' : ''}</span>`;
 }
 
 $('#sessBar').addEventListener('click', (e) => {
   const t = /** @type {HTMLElement} */ (e.target);
   const x = t.closest('[data-close]');
+  if (t.id === 'closeAll') { closeAll(); return; }
   if (x instanceof HTMLElement) { e.stopPropagation(); closeSession(String(x.dataset.close)); return; }
   const b = t.closest('.sess');
   if (b instanceof HTMLElement) switchTo(String(b.dataset.sid));
@@ -236,7 +243,7 @@ async function switchTo(sid) {
 async function closeSession(sid) {
   const s = ui.state.sessions.find((x) => x.id === sid);
   if (!s) return;
-  if (s.running) { td.toast(`「${sessName(s)}」還有指令在執行，請先停止`, 'warn'); return; }
+  if (s.running) { await forceStop(s, false); return; }
   let opts = {};
   if (s.pending) {
     const r = await td.dialog.message({ type: 'question', message: `「${sessName(s)}」有未提交的交易`, detail: '中斷連線前要提交（Commit）還是回滾（Rollback）？', buttons: ['Commit', 'Rollback', '取消'], defaultId: 1, cancelId: 2 });
@@ -247,6 +254,36 @@ async function closeSession(sid) {
     applyState(await td.invoke('disconnect', sid, opts));
     setFoot(`已中斷「${sessName(s)}」`);
   } catch (err) { td.toast(msgOf(err), 'error'); }
+}
+
+/**
+ * 強制中斷：直接切斷連線，不等資料庫回應
+ * @param {Session} s @param {boolean} offerReconnect 提供「重新連線」選項（保留分頁與工作區）
+ */
+async function forceStop(s, offerReconnect) {
+  const detail = `直接切斷連線，不等資料庫回應。${s.pending ? '\n未提交的交易會回滾。' : ''}\n已經送出的指令，資料庫端可能還要一段時間才會結束。`;
+  const buttons = offerReconnect ? ['強制中斷並重新連線', '只中斷', '取消'] : ['停止並中斷', '取消'];
+  const r = await td.dialog.message({ type: 'warning', message: `「${sessName(s)}」還有指令在執行，要強制中斷嗎？`, detail, buttons, defaultId: buttons.length - 1, cancelId: buttons.length - 1 });
+  if (r.response === buttons.length - 1) return;
+  const now = ui.state.sessions.find((x) => x.id === s.id);
+  if (!now) return;
+  if (!now.running && offerReconnect) { td.toast('指令已經停止，不需要強制中斷', 'info'); return; }
+  try {
+    const f = await td.invoke('forceStop', s.id, { reconnect: offerReconnect && r.response === 0 });
+    applyState(f.state);
+    if (f.error) td.dialog.message({ type: 'error', message: `已中斷「${sessName(s)}」，但無法重新連線`, detail: f.error });
+    else setFoot(`已強制中斷「${sessName(s)}」${f.reconnected ? '並重新連線' : ''}`);
+  } catch (err) { td.toast(msgOf(err), 'error'); }
+}
+
+async function closeAll() {
+  const list = ui.state.sessions;
+  const busy = list.filter((s) => s.running).length;
+  const pending = list.filter((s) => s.pending).length;
+  const notes = [busy ? `${busy} 條還有指令在執行，會強制停止` : '', pending ? `${pending} 條有未提交的交易，會回滾` : ''].filter(Boolean);
+  const r = await td.dialog.message({ type: notes.length ? 'warning' : 'question', message: `中斷全部 ${list.length} 條連線？`, detail: notes.join('\n'), buttons: ['全部中斷', '取消'], defaultId: 1, cancelId: 1 });
+  if (r.response !== 0) return;
+  try { applyState(await td.invoke('disconnectAll')); setFoot('已中斷全部連線'); } catch (err) { td.toast(msgOf(err), 'error'); }
 }
 
 function renderProfiles() {
@@ -344,6 +381,23 @@ async function afterConnect(r) {
   if (r.rememberError) td.toast(r.rememberError, 'warn');
 }
 
+/** 建立連線；期間可以取消。取消時回傳 null @param {Profile} p @param {string | null} password @param {Record<string, any>} opts */
+async function invokeConnect(p, password, opts) {
+  ui.connecting = p;
+  applyActive();
+  try {
+    const r = await td.invoke('connect', p.id, password, opts);
+    if (r.cancelled) { setFoot(`已取消連線「${p.name}」`); return null; }
+    return r;
+  } finally {
+    ui.connecting = null;
+    applyActive();
+  }
+}
+$('#connInfo').addEventListener('click', (e) => {
+  if (/** @type {HTMLElement} */ (e.target).id === 'connCancel' && ui.connecting) td.invoke('cancelConnect', ui.connecting.id);
+});
+
 /** @param {string} title @param {unknown} err */
 function connectFailed(title, err) {
   applyActive();
@@ -374,11 +428,9 @@ async function connectSelected(newSession) {
   if (open.length && !newSession) { await switchTo(open[0].id); return; }
   if (!ui.savedPasswords.includes(p.id)) { askPassword(p, undefined, newSession); return; }
   // 有記住密碼：直接連線
-  $('#connInfo').innerHTML = `<span class="badge info">連線到「${td.escape(p.name)}」中…</span>`;
-  btn('#connectBtn').disabled = true;
-  btn('#connectNewBtn').disabled = true;
   try {
-    const r = await td.invoke('connect', p.id, null, { newSession: newSession || undefined });
+    const r = await invokeConnect(p, null, { newSession: newSession || undefined });
+    if (!r) return;
     if (r.needPassword) { applyActive(); askPassword(p, r.reason, newSession); return; }
     await afterConnect(r);
   } catch (err) {
@@ -396,10 +448,9 @@ pwForm.addEventListener('submit', async (e) => {
   const p = ui.profiles.find((x) => x.id === pwForm.dataset.pid);
   pwDlg.close();
   if (!p) return;
-  $('#connInfo').innerHTML = `<span class="badge info">連線到「${td.escape(p.name)}」中…</span>`;
-  btn('#connectBtn').disabled = true;
   try {
-    const r = await td.invoke('connect', p.id, password, { remember: remember || undefined, newSession: pwForm.dataset.newSession === '1' || undefined });
+    const r = await invokeConnect(p, password, { remember: remember || undefined, newSession: pwForm.dataset.newSession === '1' || undefined });
+    if (!r) return;
     await afterConnect(r);
     if (remember && !r.rememberError) td.toast('已記住密碼，下次連線不需再輸入', 'success');
   } catch (err) {
@@ -495,7 +546,7 @@ async function run(which) {
     const failed = r.results.find((/** @type {any} */ x) => !x.ok);
     const active = failed ? r.results.indexOf(failed) : Math.max(0, r.results.findIndex((/** @type {any} */ x) => x.kind === 'query'));
     const total = r.results.reduce((/** @type {number} */ n, /** @type {any} */ x) => n + x.ms, 0);
-    const foot = failed ? `第 ${r.results.length} / ${r.total} 句發生錯誤，後續指令未執行` : `已執行 ${r.executed} 句，共 ${total} ms`;
+    const foot = r.stopped ? `已停止：執行了 ${r.results.length} / ${r.total} 句` : failed ? `第 ${r.results.length} / ${r.total} 句發生錯誤，後續指令未執行` : `已執行 ${r.executed} 句，共 ${total} ms`;
     ui.history = (await td.invoke('state')).history;
     if (sid !== ui.activeSid) {
       // 執行期間切到別的連線：結果留在原連線的工作區
@@ -518,7 +569,15 @@ async function run(which) {
 
 $('#runBtn').onclick = () => run('current');
 $('#runAllBtn').onclick = () => run('all');
-$('#cancelBtn').onclick = () => td.invoke('cancel', ui.activeSid);
+$('#cancelBtn').onclick = async () => {
+  const s = cur();
+  if (!s || !s.running) return;
+  if (s.stopping) { await forceStop(s, true); return; }
+  try {
+    applyState(await td.invoke('cancel', s.id));
+    if (cur()?.stopping) setFoot('已要求停止，等待資料庫回應…　太久沒有反應時可按「強制中斷」');
+  } catch (err) { td.toast(msgOf(err), 'error'); }
+};
 $('#commitBtn').onclick = async () => {
   try { applyState(await td.invoke('commit', ui.activeSid)); setFoot('已提交（Commit）'); } catch (err) { td.toast(msgOf(err), 'error'); }
 };
@@ -548,7 +607,7 @@ editor.addEventListener('input', storeSql);
 document.addEventListener('keydown', (e) => {
   if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || !/^[1-9]$/.test(e.key)) return;
   const s = ui.state.sessions[Number(e.key) - 1];
-  if (!s) return;
+  if (!s || document.querySelector('dialog[open]')) return;
   e.preventDefault();
   switchTo(s.id);
 });
@@ -572,6 +631,7 @@ function showMessage(title, body, error) {
 /** @param {any} r @param {number} i */
 function tabLabel(r, i) {
   if (!r.ok) return `#${i + 1} 錯誤`;
+  if (r.compileErrors && r.compileErrors.length) return `#${i + 1} 編譯錯誤`;
   if (r.kind === 'query') return `#${i + 1} 結果（${r.rows.length}${r.truncated ? '+' : ''}）`;
   return `#${i + 1} ${r.kind === 'dml' ? `${r.rowsAffected} 列` : '完成'}`;
 }
@@ -579,7 +639,7 @@ function tabLabel(r, i) {
 /** @param {any} r */
 function boundChips(r) {
   if (!r.bound || !r.bound.length) return '';
-  return `<div class="chips">${r.bound.map((/** @type {any} */ b) => `<span class="chip">:${td.escape(b.name)} = ${b.value === null ? 'NULL' : td.escape(b.value)}</span>`).join('')}</div>`;
+  return `<div class="chips">${r.bound.map((/** @type {any} */ b) => `<span class="chip">:${td.escape(b.name)} = ${b.value === null ? 'NULL' : td.escape(b.value)}${'out' in b ? ` → ${b.out === null ? 'NULL' : td.escape(b.out)}` : ''}</span>`).join('')}</div>`;
 }
 
 function renderResults() {
@@ -595,6 +655,11 @@ function renderResults() {
   }
   if (r.kind !== 'query') {
     const what = r.kind === 'dml' ? `${r.rowsAffected} 列受影響${ui.state.autoCommit ? '（已自動提交）' : '（尚未提交）'}` : '執行完成';
+    if (r.compileErrors && r.compileErrors.length) {
+      $('#pane').innerHTML = `<div class="msg"><b class="warn">已建立，但有 ${r.compileErrors.length} 個編譯錯誤（物件無效）</b>
+        <pre class="err">${r.compileErrors.map((/** @type {any} */ e) => td.escape(`第 ${e.line} 行，第 ${e.pos} 字：${e.text}`)).join('\n')}</pre>${sqlBlock}</div>`;
+      return;
+    }
     $('#pane').innerHTML = `<div class="msg"><b class="ok">✓ ${what}</b><span class="faint">　${r.ms} ms</span>${boundChips(r)}${sqlBlock}</div>${out}`;
     return;
   }
@@ -677,15 +742,23 @@ async function loadObjects() {
   }
 }
 
+/** @type {Record<string, { k: string, text: string }>} */
+const KIND = {
+  TABLE: { k: 'T', text: '資料表' }, VIEW: { k: 'V', text: '檢視表' }, PROCEDURE: { k: 'P', text: '程序' },
+  FUNCTION: { k: 'F', text: '函式' }, PACKAGE: { k: 'K', text: '套件' }, TRIGGER: { k: 'G', text: '觸發程序' },
+};
+const isTable = (/** @type {string | undefined} */ type) => type === 'TABLE' || type === 'VIEW';
+
 function renderObjects() {
   const q = /** @type {HTMLInputElement} */ ($('#objFilter')).value.trim().toUpperCase();
-  const list = ui.objects.filter((o) => !q || o.NAME.toUpperCase().includes(q) || (o.COMMENTS || '').toUpperCase().includes(q));
+  const kind = /** @type {HTMLSelectElement} */ ($('#objKind')).value;
+  const list = ui.objects.filter((o) => (!kind || kind.split(',').includes(o.TYPE)) && (!q || o.NAME.toUpperCase().includes(q) || (o.COMMENTS || '').toUpperCase().includes(q)));
   if (!cur()) { $('#objList').innerHTML = '<div class="sideEmpty">連線後顯示資料表</div>'; return; }
   $('#objList').innerHTML = list.length
-    ? list.map((o) => `<div class="obj ${o.NAME === ui.selectedObject ? 'sel' : ''}" data-name="${td.escape(o.NAME)}" title="${td.escape(o.COMMENTS || '')}　雙擊查詢前 100 列">
-        <span class="k ${o.TYPE === 'VIEW' ? 'V' : 'T'}">${o.TYPE === 'VIEW' ? 'V' : 'T'}</span>
-        <span class="n">${td.escape(o.NAME)}</span>${o.NUM_ROWS != null ? `<span class="c">${Number(o.NUM_ROWS).toLocaleString()}</span>` : ''}</div>`).join('')
-    : `<div class="sideEmpty">${ui.objects.length ? '沒有符合的項目' : '這個 schema 沒有資料表或檢視表'}</div>`;
+    ? list.map((o) => `<div class="obj ${o.NAME === ui.selectedObject ? 'sel' : ''}" data-name="${td.escape(o.NAME)}" data-type="${o.TYPE}" title="${td.escape(isTable(o.TYPE) ? `${o.COMMENTS || ''}　雙擊查詢前 100 列` : KIND[o.TYPE].text)}${o.STATUS === 'INVALID' ? '　（無效：需要重新編譯）' : ''}">
+        <span class="k ${KIND[o.TYPE].k}" title="${KIND[o.TYPE].text}">${KIND[o.TYPE].k}</span>
+        <span class="n">${td.escape(o.NAME)}</span>${o.STATUS === 'INVALID' ? '<span class="c err">無效</span>' : ''}${o.NUM_ROWS != null ? `<span class="c">${Number(o.NUM_ROWS).toLocaleString()}</span>` : ''}</div>`).join('')
+    : `<div class="sideEmpty">${ui.objects.length ? '沒有符合的項目' : '這個 schema 沒有物件'}</div>`;
 }
 
 /** 必要時加上引號，並在非目前 schema 時加上擁有者 @param {string} name */
@@ -725,11 +798,13 @@ async function showDescribe(name) {
     $('#pane').innerHTML = `<div class="row" style="padding:8px 12px">
         <b>${td.escape(qualified(name))}</b><span class="badge">${obj && obj.TYPE === 'VIEW' ? '檢視表' : '資料表'}</span>
         <span class="muted" style="font-size:12px">${td.escape((obj && obj.COMMENTS) || '')}</span><span class="spacer"></span>
-        <button class="secondary" id="dTop">查詢前 100 列</button><button class="ghost" id="dSelect">插入 SELECT</button><button class="ghost" id="dName">插入名稱</button></div>
+        <button class="secondary" id="dTop">查詢前 100 列</button><button class="ghost" id="dSelect">插入 SELECT</button><button class="ghost" id="dName">插入名稱</button>
+        <button class="ghost" id="dEdit">${obj && obj.TYPE === 'VIEW' ? '編輯檢視表…' : '修改欄位…'}</button><button class="ghost" id="dTrigger">觸發程序…</button>${obj && obj.TYPE === 'VIEW' ? '' : '<button class="ghost" id="dIndex">索引…</button><button class="ghost" id="dDbml">DBML…</button><button class="ghost" id="dDump">傾印…</button>'}</div>
       <table class="grid"><thead><tr><th>#</th><th>欄位</th><th>型別</th><th>可為 NULL</th><th>說明</th></tr></thead><tbody>
       ${cols.map((/** @type {any} */ c) => `<tr><td class="rn">${c.pos}</td><td>${c.pk ? '🔑 ' : ''}${td.escape(c.name)}</td><td><code>${td.escape(c.type)}</code></td><td>${c.nullable ? 'Y' : '<b>N</b>'}</td><td class="muted">${td.escape(c.comments)}</td></tr>`).join('')}
       </tbody></table>`;
     $('#dTop').onclick = () => queryTop(name);
+    bindObjectTools(name, !!(obj && obj.TYPE === 'VIEW'));
     $('#dName').onclick = () => { editor.setRangeText(qualified(name), editor.selectionStart, editor.selectionEnd, 'end'); editor.focus(); };
     $('#dSelect').onclick = () => {
       const colList = cols.map((/** @type {any} */ c) => (/^[A-Z][A-Z0-9_$#]*$/.test(c.name) ? c.name : `"${c.name}"`)).join(',\n       ');
@@ -743,13 +818,14 @@ async function showDescribe(name) {
 
 $('#objList').addEventListener('click', (e) => {
   const el = /** @type {HTMLElement} */ (e.target).closest('.obj');
-  if (el instanceof HTMLElement && el.dataset.name) showDescribe(el.dataset.name);
+  if (el instanceof HTMLElement && el.dataset.name) { if (isTable(el.dataset.type)) showDescribe(el.dataset.name); else showSource(el.dataset.name, String(el.dataset.type)); }
 });
 $('#objList').addEventListener('dblclick', (e) => {
   const el = /** @type {HTMLElement} */ (e.target).closest('.obj');
-  if (el instanceof HTMLElement && el.dataset.name) queryTop(el.dataset.name);
+  if (el instanceof HTMLElement && el.dataset.name && isTable(el.dataset.type)) queryTop(el.dataset.name);
 });
 $('#objFilter').addEventListener('input', renderObjects);
+$('#objKind').addEventListener('change', renderObjects);
 schemaSel.addEventListener('change', loadObjects);
 $('#refreshObjects').onclick = loadObjects;
 
