@@ -26,10 +26,10 @@ function ready() {
 function showResults(sid, results, foot) {
   if (sid !== ui.activeSid) {
     const w = workspaces.get(sid);
-    if (w) Object.assign(w, { results, active: 0, foot });
+    if (w) Object.assign(w, { results: [...results, ...w.results.filter(editDirty)], active: 0, foot });
     return;
   }
-  ui.results = results;
+  ui.results = [...results, ...ui.results.filter(editDirty)]; // 還沒儲存的資料編輯要留著
   ui.active = 0;
   renderResults();
   setFoot(foot);
@@ -374,7 +374,7 @@ async function wizardView(name) {
 
 /** 結構畫面上的按鈕（app.js 的 showDescribe 呼叫） @param {string} name @param {boolean} view */
 function bindObjectTools(name, view) {
-  $('#dEdit').onclick = () => (view ? wizardView(name) : wizardAlterTable(name));
+  $('#dAlter').onclick = () => (view ? wizardView(name) : wizardAlterTable(name));
   $('#dTrigger').onclick = () => wizardCreateTrigger(name);
   if (view) return;
   $('#dIndex').onclick = () => wizardCreateIndex(name);
@@ -439,7 +439,7 @@ function openExport(mode, name) {
         D('#xMsg').textContent = `${list.length} 個資料表`;
         D('#xOut').innerHTML = `${r.skipped.length ? `<div class="xbanner warn">參照的資料表沒有選取，略過 ${r.skipped.length} 個外鍵：${r.skipped.slice(0, 5).map(E).join('、')}${r.skipped.length > 5 ? '…' : ''}</div>` : ''}
           <textarea id="xText" rows="12" readonly style="margin-top:8px">${E(r.dbml)}</textarea><div class="wfoot" style="margin-top:4px"><button class="secondary" id="xCopy">複製</button><button class="secondary" id="xSave">存成 .dbml</button></div>`;
-        D('#xCopy').onclick = () => { D('#xText').select(); td.toast(document.execCommand('copy') ? '已複製' : '無法複製，請手動選取', 'info'); };
+        D('#xCopy').onclick = async () => { const done = await copyText(r.dbml); td.toast(done ? '已複製' : '無法複製到剪貼簿', done ? 'success' : 'error'); };
         D('#xSave').onclick = async () => {
           try { const f = await td.invoke('tools.saveText', { text: r.dbml, name: owner, ext: 'dbml', label: 'DBML' }); if (f) td.toast(`已儲存 ${f}`, 'success'); } catch (err) { td.toast(msgOf(err), 'error'); }
         };
@@ -493,7 +493,7 @@ async function showSource(name, type) {
     const draw = () => {
       const p = r.parts[part];
       const at = { owner, name, type: p.type };
-      $('#tabs').innerHTML = r.parts.map((/** @type {any} */ x, /** @type {number} */ i) => `<button class="${i === part ? 'on' : ''}" data-part="${i}">${E(name)}${r.parts.length > 1 ? (x.type === 'PACKAGE' ? ' 規格' : ' 本體') : ''}</button>`).join('');
+      $('#tabs').innerHTML = resultTabs(-1) + r.parts.map((/** @type {any} */ x, /** @type {number} */ i) => `<button class="${i === part ? 'on' : ''}" data-part="${i}">${E(name)}${r.parts.length > 1 ? (x.type === 'PACKAGE' ? ' 規格' : ' 本體') : ''}</button>`).join('');
       $('#pane').innerHTML = `<div class="row" style="padding:8px 12px"><b>${E(qualified(name))}</b><span class="badge">${E(KIND[type].text)}</span>${p.errors.length ? `<span class="badge err">${p.errors.length} 個編譯錯誤</span>` : ''}
           <span class="muted" style="font-size:12px">點行號可設定中斷點</span><span class="spacer"></span>
           ${r.programs.length ? '<button id="sRun">執行 / 偵錯…</button>' : ''}<button class="ghost" id="sEdit">放進編輯器</button></div>

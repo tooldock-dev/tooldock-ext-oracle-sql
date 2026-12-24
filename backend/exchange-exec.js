@@ -323,4 +323,4 @@ async function execute(conn, analysis, { prompts = {}, context = {}, dryRun = fa
   return data;
 }
 
-module.exports = { execute, prepare, toBind, columnType, isoLocal, normalizeDecimal, enforceSize, ExpectError };
+module.exports = { execute, prepare, toBind, columnType, fetchTypeHandler, isoLocal, normalizeDecimal, enforceSize, ExpectError };

@@ -114,6 +114,7 @@ function applyActive() {
   // 已送出停止但資料庫還沒回應：同一個按鈕改成強制中斷
   btn('#cancelBtn').textContent = s && s.stopping ? '■ 強制中斷' : '■ 停止';
   btn('#cancelBtn').title = s && s.stopping ? '資料庫還沒有回應停止要求；可以直接切斷連線' : '停止目前的指令，連線與交易保留';
+  updateEditDialog();
   btn('#commitBtn').disabled = !(s && s.pending);
   btn('#rollbackBtn').disabled = !(s && s.pending);
   autoCommit.checked = st.autoCommit;
@@ -250,18 +251,22 @@ async function closeSession(sid) {
     if (r.response === 2) return;
     opts = { commit: r.response === 0 };
   }
+  if (hasEdits(sid) && !(await confirmDiscard('中斷連線'))) return;
   try {
     applyState(await td.invoke('disconnect', sid, opts));
     setFoot(`已中斷「${sessName(s)}」`);
   } catch (err) { td.toast(msgOf(err), 'error'); }
 }
 
+/** 這條連線有尚未儲存的資料編輯 @param {string} sid */
+const hasEdits = (sid) => (sid === ui.activeSid ? ui.results : (workspaces.get(sid)?.results || [])).some(editDirty);
+
 /**
  * 強制中斷：直接切斷連線，不等資料庫回應
  * @param {Session} s @param {boolean} offerReconnect 提供「重新連線」選項（保留分頁與工作區）
  */
 async function forceStop(s, offerReconnect) {
-  const detail = `直接切斷連線，不等資料庫回應。${s.pending ? '\n未提交的交易會回滾。' : ''}\n已經送出的指令，資料庫端可能還要一段時間才會結束。`;
+  const detail = `直接切斷連線，不等資料庫回應。${s.pending ? '\n未提交的交易會回滾。' : ''}${hasEdits(s.id) ? '\n中斷後不重新連線時，尚未儲存的資料變更會放棄。' : ''}\n已經送出的指令，資料庫端可能還要一段時間才會結束。`;
   const buttons = offerReconnect ? ['強制中斷並重新連線', '只中斷', '取消'] : ['停止並中斷', '取消'];
   const r = await td.dialog.message({ type: 'warning', message: `「${sessName(s)}」還有指令在執行，要強制中斷嗎？`, detail, buttons, defaultId: buttons.length - 1, cancelId: buttons.length - 1 });
   if (r.response === buttons.length - 1) return;
@@ -280,7 +285,8 @@ async function closeAll() {
   const list = ui.state.sessions;
   const busy = list.filter((s) => s.running).length;
   const pending = list.filter((s) => s.pending).length;
-  const notes = [busy ? `${busy} 條還有指令在執行，會強制停止` : '', pending ? `${pending} 條有未提交的交易，會回滾` : ''].filter(Boolean);
+  const edits = list.filter((s) => hasEdits(s.id)).length;
+  const notes = [busy ? `${busy} 條還有指令在執行，會強制停止` : '', pending ? `${pending} 條有未提交的交易，會回滾` : '', edits ? `${edits} 條有尚未儲存的資料變更，會放棄` : ''].filter(Boolean);
   const r = await td.dialog.message({ type: notes.length ? 'warning' : 'question', message: `中斷全部 ${list.length} 條連線？`, detail: notes.join('\n'), buttons: ['全部中斷', '取消'], defaultId: 1, cancelId: 1 });
   if (r.response !== 0) return;
   try { applyState(await td.invoke('disconnectAll')); setFoot('已中斷全部連線'); } catch (err) { td.toast(msgOf(err), 'error'); }
@@ -531,11 +537,13 @@ async function run(which) {
   const text = selected ? editor.value.slice(editor.selectionStart, editor.selectionEnd) : editor.value;
   const mode = which === 'all' ? 'all' : selected ? 'selection' : 'current';
   const req = { sid, text, cursor: editor.selectionStart, mode };
+  /** @type {Record<string, { type: string, value: string }> | null} */
+  let binds = null;
   try {
     let r = await td.invoke('execute', req);
     if (r.needBinds) {
       if (r.range && mode === 'current') editor.setSelectionRange(r.range.start, Math.min(r.range.end + 1, editor.value.length));
-      const binds = await askBinds(r.needBinds);
+      binds = await askBinds(r.needBinds);
       if (!binds) { setFoot('已取消執行'); return; }
       setFoot('執行中…');
       r = await td.invoke('execute', { ...req, binds });
@@ -543,19 +551,22 @@ async function run(which) {
       setFoot('執行中…');
     }
     applyState(r.state);
+    for (const x of r.results) x.binds = binds; // 「編輯資料」重新查詢時沿用
     const failed = r.results.find((/** @type {any} */ x) => !x.ok);
     const active = failed ? r.results.indexOf(failed) : Math.max(0, r.results.findIndex((/** @type {any} */ x) => x.kind === 'query'));
     const total = r.results.reduce((/** @type {number} */ n, /** @type {any} */ x) => n + x.ms, 0);
     const foot = r.stopped ? `已停止：執行了 ${r.results.length} / ${r.total} 句` : failed ? `第 ${r.results.length} / ${r.total} 句發生錯誤，後續指令未執行` : `已執行 ${r.executed} 句，共 ${total} ms`;
     ui.history = (await td.invoke('state')).history;
+    // 還沒儲存的資料編輯留在分頁上，不會被新的結果蓋掉
+    const keepEdits = (/** @type {any[]} */ old) => [...r.results, ...old.filter(editDirty)];
     if (sid !== ui.activeSid) {
       // 執行期間切到別的連線：結果留在原連線的工作區
       const w = workspaces.get(sid);
-      if (w) Object.assign(w, { results: r.results, active, foot });
+      if (w) Object.assign(w, { results: keepEdits(w.results), active, foot });
       td.toast(`「${sessName(s)}」${failed ? '執行發生錯誤' : '執行完成'}`, failed ? 'error' : 'info');
       return;
     }
-    ui.results = r.results;
+    ui.results = keepEdits(ui.results);
     ui.active = active;
     if (r.range && mode === 'current') editor.setSelectionRange(r.range.start, Math.min(r.range.end + 1, editor.value.length));
     renderResults();
@@ -582,7 +593,7 @@ $('#commitBtn').onclick = async () => {
   try { applyState(await td.invoke('commit', ui.activeSid)); setFoot('已提交（Commit）'); } catch (err) { td.toast(msgOf(err), 'error'); }
 };
 $('#rollbackBtn').onclick = async () => {
-  try { applyState(await td.invoke('rollback', ui.activeSid)); setFoot('已回滾（Rollback）'); } catch (err) { td.toast(msgOf(err), 'error'); }
+  try { applyState(await td.invoke('rollback', ui.activeSid)); setFoot('已回滾（Rollback）'); await reloadAfterRollback(); } catch (err) { td.toast(msgOf(err), 'error'); }
 };
 autoCommit.onchange = async () => applyState(await td.invoke('setAutoCommit', autoCommit.checked));
 
@@ -630,6 +641,7 @@ function showMessage(title, body, error) {
 
 /** @param {any} r @param {number} i */
 function tabLabel(r, i) {
+  if (r.kind === 'edit') return `✎ ${td.escape(r.table)}${editDirty(r) ? ' ●' : ''}`;
   if (!r.ok) return `#${i + 1} 錯誤`;
   if (r.compileErrors && r.compileErrors.length) return `#${i + 1} 編譯錯誤`;
   if (r.kind === 'query') return `#${i + 1} 結果（${r.rows.length}${r.truncated ? '+' : ''}）`;
@@ -642,11 +654,15 @@ function boundChips(r) {
   return `<div class="chips">${r.bound.map((/** @type {any} */ b) => `<span class="chip">:${td.escape(b.name)} = ${b.value === null ? 'NULL' : td.escape(b.value)}${'out' in b ? ` → ${b.out === null ? 'NULL' : td.escape(b.out)}` : ''}</span>`).join('')}</div>`;
 }
 
+/** @param {number} active 目前的分頁；-1 = 都不是 */
+const resultTabs = (active) => ui.results.map((r, i) => `<button class="${i === active ? 'on' : ''} ${r.ok ? '' : 'err'}" data-i="${i}">${tabLabel(r, i)}</button>`).join('');
+
 function renderResults() {
   const list = ui.results;
-  $('#tabs').innerHTML = list.map((r, i) => `<button class="${i === ui.active ? 'on' : ''} ${r.ok ? '' : 'err'}" data-i="${i}">${tabLabel(r, i)}</button>`).join('');
+  $('#tabs').innerHTML = resultTabs(ui.active);
   const r = list[ui.active];
   if (!r) { $('#pane').innerHTML = ''; return; }
+  if (r.kind === 'edit') { renderEdit(r); return; }
   const sqlBlock = `<pre>${td.escape(r.sql.length > 2000 ? `${r.sql.slice(0, 2000)}…` : r.sql)}</pre>`;
   const out = r.output && r.output.length ? `<div class="msg"><b>DBMS_OUTPUT</b><pre>${td.escape(r.output.join('\n'))}</pre></div>` : '';
   if (!r.ok) {
@@ -664,11 +680,13 @@ function renderResults() {
     return;
   }
   const head = `<tr><th>#</th>${r.columns.map((/** @type {any} */ c) => `<th>${td.escape(c.name)}<span class="t">${td.escape(c.type)}</span></th>`).join('')}</tr>`;
-  const body = r.rows.map((/** @type {any[]} */ row, /** @type {number} */ n) => `<tr><td class="rn">${n + 1}</td>${row.map((v) => (v === null ? '<td class="null">NULL</td>' : `<td class="${typeof v === 'number' ? 'num' : ''}" title="${td.escape(v)}">${td.escape(v)}</td>`)).join('')}</tr>`).join('');
+  const body = r.rows.map((/** @type {any[]} */ row, /** @type {number} */ n) => `<tr><td class="rn">${n + 1}</td>${row.map((v, ci) => (v === null ? '<td class="null">NULL</td>' : `<td class="${typeof v === 'number' || r.columns[ci].type === 'NUMBER' ? 'num' : ''}" title="${td.escape(v)}">${td.escape(v)}</td>`)).join('')}</tr>`).join('');
   $('#pane').innerHTML = `<div class="row" style="padding:6px 12px;font-size:12px">
       <span class="muted">${r.rows.length} 列${r.truncated ? `（只顯示前 ${r.rows.length} 列，可在設定調整上限）` : ''}　${r.ms} ms</span>${boundChips(r)}
-      <span class="spacer"></span><button class="ghost" id="csvBtn" title="存成 CSV 檔（UTF-8，Excel 可直接開啟）">匯出 CSV</button>${/** @type {any} */ (td).exchange ? '<button class="ghost" id="shareBtn" title="把結果交給其他工具，例如報表產生器、資料轉換">⇄ 分享結果…</button>' : ''}</div>
+      <span class="spacer"></span>${r.single ? '<button class="secondary" id="editBtn" title="以 ROWID 編輯這個資料表：新增、修改、刪除資料列">✎ 編輯資料</button>' : ''}<button class="ghost" id="sqlBtn" title="把查詢結果組成 SELECT / INSERT / DELETE 指令">轉成 SQL…</button><button class="ghost" id="csvBtn" title="存成 CSV 檔（UTF-8，Excel 可直接開啟）">匯出 CSV</button>${/** @type {any} */ (td).exchange ? '<button class="ghost" id="shareBtn" title="把結果交給其他工具，例如報表產生器、資料轉換">⇄ 分享結果…</button>' : ''}</div>
     <table class="grid"><thead>${head}</thead><tbody>${body}</tbody></table>${out}`;
+  $('#sqlBtn').onclick = () => openSqlExport(r);
+  if (r.single) $('#editBtn').onclick = () => openEdit({ ...r.single, binds: r.binds });
   $('#csvBtn').onclick = async () => {
     try {
       const file = await td.invoke('exportCsv', { columns: r.columns, rows: r.rows });
@@ -794,15 +812,16 @@ async function showDescribe(name) {
     const cols = await td.invoke('describe', { sid, owner: schemaSel.value, name });
     if (sid !== ui.activeSid) return;
     const obj = ui.objects.find((o) => o.NAME === name);
-    $('#tabs').innerHTML = `<button class="on">${td.escape(name)} 結構</button>`;
+    $('#tabs').innerHTML = `${resultTabs(-1)}<button class="on">${td.escape(name)} 結構</button>`;
     $('#pane').innerHTML = `<div class="row" style="padding:8px 12px">
         <b>${td.escape(qualified(name))}</b><span class="badge">${obj && obj.TYPE === 'VIEW' ? '檢視表' : '資料表'}</span>
         <span class="muted" style="font-size:12px">${td.escape((obj && obj.COMMENTS) || '')}</span><span class="spacer"></span>
-        <button class="secondary" id="dTop">查詢前 100 列</button><button class="ghost" id="dSelect">插入 SELECT</button><button class="ghost" id="dName">插入名稱</button>
-        <button class="ghost" id="dEdit">${obj && obj.TYPE === 'VIEW' ? '編輯檢視表…' : '修改欄位…'}</button><button class="ghost" id="dTrigger">觸發程序…</button>${obj && obj.TYPE === 'VIEW' ? '' : '<button class="ghost" id="dIndex">索引…</button><button class="ghost" id="dDbml">DBML…</button><button class="ghost" id="dDump">傾印…</button>'}</div>
+        <button class="secondary" id="dEdit" title="新增、修改、刪除資料列">✎ 編輯資料</button><button class="secondary" id="dTop">查詢前 100 列</button><button class="ghost" id="dSelect">插入 SELECT</button><button class="ghost" id="dName">插入名稱</button>
+        <button class="ghost" id="dAlter">${obj && obj.TYPE === 'VIEW' ? '編輯檢視表…' : '修改欄位…'}</button><button class="ghost" id="dTrigger">觸發程序…</button>${obj && obj.TYPE === 'VIEW' ? '' : '<button class="ghost" id="dIndex">索引…</button><button class="ghost" id="dDbml">DBML…</button><button class="ghost" id="dDump">傾印…</button>'}</div>
       <table class="grid"><thead><tr><th>#</th><th>欄位</th><th>型別</th><th>可為 NULL</th><th>說明</th></tr></thead><tbody>
       ${cols.map((/** @type {any} */ c) => `<tr><td class="rn">${c.pos}</td><td>${c.pk ? '🔑 ' : ''}${td.escape(c.name)}</td><td><code>${td.escape(c.type)}</code></td><td>${c.nullable ? 'Y' : '<b>N</b>'}</td><td class="muted">${td.escape(c.comments)}</td></tr>`).join('')}
       </tbody></table>`;
+    $('#dEdit').onclick = () => openEdit({ table: qualified(name), alias: '', tail: '', binds: null });
     $('#dTop').onclick = () => queryTop(name);
     bindObjectTools(name, !!(obj && obj.TYPE === 'VIEW'));
     $('#dName').onclick = () => { editor.setRangeText(qualified(name), editor.selectionStart, editor.selectionEnd, 'end'); editor.focus(); };

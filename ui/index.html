@@ -107,6 +107,28 @@
     #historyList div { padding: 6px 10px; font-family: var(--mono); font-size: 11.5px; border-bottom: 1px solid var(--border); cursor: pointer; white-space: pre-wrap; max-height: 64px; overflow: hidden; }
     #historyList div:hover { background: var(--bg-hover); }
 
+    /* ── 資料編輯 ── */
+    .editBar { display: flex; gap: 6px; align-items: center; padding: 6px 12px; font-size: 12px; position: sticky; left: 0; }
+    .editBar code { white-space: nowrap; }
+    .editBar textarea { flex: 1; min-width: 120px; min-height: 26px; resize: vertical; font-family: var(--mono); font-size: 12px; }
+    .editBar button { min-height: 24px; padding: 0 8px; font-size: 12px; white-space: nowrap; }
+    #pane table.edit td.ed { cursor: text; }
+    #pane table.edit td.ed:hover { background: var(--bg-hover); }
+    #pane table.edit td.ro { color: var(--fg-muted); }
+    #pane table.edit td.changed { background: rgba(210, 153, 34, .22); }
+    #pane table.edit tr.new td { background: rgba(63, 185, 80, .14); }
+    #pane table.edit tr.del td { background: rgba(248, 81, 73, .14); text-decoration: line-through; }
+    #pane table.edit tr.del td.act { text-decoration: none; }
+    #pane table.edit td.act { white-space: nowrap; }
+    #pane table.edit td.act button { min-height: 18px; padding: 0 5px; font-size: 11px; }
+    #pane table.edit td.editing { padding: 0; overflow: visible; }
+    #pane table.edit td.editing textarea { display: block; width: 100%; min-width: 160px; min-height: 26px; box-sizing: border-box; resize: both; font: inherit; }
+    dialog.wide { width: min(860px, 94vw); }
+    .sqlPreview { width: 100%; box-sizing: border-box; height: 240px; resize: vertical; font-family: var(--mono); font-size: 12px; white-space: pre; margin: 0; }
+    #sxCols { max-height: 190px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 10px; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); padding: 6px 10px; gap: 2px 12px; }
+    #sxCols label { display: flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--fg); overflow: hidden; white-space: nowrap; }
+    #sxCols label.off { opacity: .45; }
+
     /* ── 資料交換：其他工具分享的 SQL ── */
     #sideTabs .count { display: inline-block; min-width: 16px; padding: 0 4px; margin-left: 4px; border-radius: 8px; background: var(--accent); color: #fff; font-size: 10px; line-height: 16px; }
     #sideTabs .count[hidden] { display: none; }
@@ -154,7 +176,7 @@
     .menuList button { display: block; width: 100%; text-align: left; background: transparent; color: var(--fg); min-height: 28px; }
     .menuList button:hover, .menuList button:focus-visible { background: var(--bg-hover); color: var(--fg-strong); }
     .menuList hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
-    dialog.wide { width: min(1040px, 95vw); max-height: 92vh; overflow: auto; }
+    #toolDlg { width: min(1040px, 95vw); max-height: 92vh; overflow: auto; }
     dialog h2 { margin-top: 0; }
     .wform { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; margin-bottom: 10px; }
     .wform > label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--fg-muted); }
@@ -331,8 +353,44 @@
   <!-- PL/SQL 偵錯 -->
   <dialog id="dbgDlg"></dialog>
 
+  <!-- 查詢結果轉成 SQL -->
+  <dialog id="sxDlg" class="wide">
+    <h2>轉成 SQL</h2>
+    <div class="row" style="gap:14px;margin-bottom:10px">
+      <label class="row" style="gap:4px"><input type="radio" name="sxKind" value="select" checked>SELECT</label>
+      <label class="row" style="gap:4px"><input type="radio" name="sxKind" value="insert">INSERT</label>
+      <label class="row" style="gap:4px"><input type="radio" name="sxKind" value="delete">DELETE</label>
+    </div>
+    <div class="f"><label for="sxTable">資料表</label><input id="sxTable" placeholder="EMPLOYEES 或 HR.EMPLOYEES" autocomplete="off" spellcheck="false"></div>
+    <div class="hint" id="sxHint" style="margin-bottom:4px"></div>
+    <div id="sxCols"></div>
+    <textarea class="sqlPreview" id="sxOut" readonly aria-label="產生的 SQL"></textarea>
+    <div class="warn" id="sxWarn" style="font-size:12px;margin:6px 0;white-space:pre-line"></div>
+    <div class="row" style="justify-content:flex-end">
+      <span class="muted" id="sxCount" style="font-size:12px;margin-right:auto"></span>
+      <button type="button" class="secondary" id="sxClose">關閉</button>
+      <button type="button" class="secondary" id="sxSave">存成 .sql</button>
+      <button type="button" class="secondary" id="sxInsert">插入編輯器</button>
+      <button type="button" id="sxCopy">複製</button>
+    </div>
+  </dialog>
+
+  <!-- 資料編輯：確認要執行的指令 -->
+  <dialog id="edDlg" class="wide">
+    <h2>確認變更</h2>
+    <div class="hint" id="edSummary" style="margin-bottom:8px"></div>
+    <textarea class="sqlPreview" id="edSql" readonly aria-label="要執行的 SQL"></textarea>
+    <div class="row" style="justify-content:flex-end;margin-top:10px">
+      <button type="button" class="secondary" id="edCopy">複製</button>
+      <button type="button" class="secondary" id="edCancel">取消</button>
+      <button type="button" id="edRun">執行</button>
+    </div>
+  </dialog>
+
   <script src="tooldock://sdk/ui-sdk.js"></script>
   <script src="vendor/sql-editor.js"></script>
+  <script src="sql-export.js"></script>
+  <script src="data-edit.js"></script>
   <script src="app.js"></script>
   <script src="exchange.js"></script>
   <script src="tools.js"></script>

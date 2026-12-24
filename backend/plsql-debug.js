@@ -15,6 +15,9 @@ const { destroy } = require('./conn-util');
 
 const REASON = { STARTING: 2, EXCEPTION: 11, FINISHED: 25 };
 const RC_TIMEOUT = 15;
+/** 等程式停下來：短時限，定期醒來檢查是否已結束。程式已停住時的操作（讀寫變數、中斷點）只等資料庫回應，忙碌時可能要好幾秒 */
+const WAIT_RUN = 'DBMS_DEBUG.SET_TIMEOUT(3)';
+const WAIT_REPLY = 'DBMS_DEBUG.SET_TIMEOUT(30)';
 const NAMESPACE = { TOP: 1, BODY: 2, TRIGGER: 3 };
 const OUT_N = { dir: oracledb.BIND_OUT, type: oracledb.NUMBER };
 const OUT_S = { dir: oracledb.BIND_OUT, type: oracledb.STRING, maxSize: 4000 };
@@ -27,7 +30,7 @@ const FLAGS = {
   abort: 'DBMS_DEBUG.abort_execution',
 };
 /** GET_VALUE 的回傳碼 → 顯示文字；其餘（找不到、不在範圍）不顯示 */
-const VALUE_NOTE = { 4: '（不支援的型別）', 18: '（集合：可監看單一元素，例如 A(1)）', 40: '（集合是 NULL）' };
+const VALUE_NOTE = { 4: '（不支援的型別）', 18: '（集合：可監看單一元素，例如 A(1)）', 40: '（集合是 NULL）', [RC_TIMEOUT]: '（資料庫沒有及時回應）' };
 
 /** @typedef {{ owner: string, name: string, type: string }} ObjectRef */
 
@@ -76,8 +79,7 @@ class PlsqlDebugger {
         (/** @type {any} */ r) => { this.outcome = { ok: true, outBinds: r.outBinds || {} }; },
         (/** @type {any} */ e) => { this.outcome = { ok: false, error: e.message, code: e.errorNum ? `ORA-${String(e.errorNum).padStart(5, '0')}` : e.code || null }; },
       );
-      // 等待時每 3 秒醒來一次：程式結束後不會留下一直在等待的工作階段
-      await this.dbg.execute('DECLARE n BINARY_INTEGER; BEGIN DBMS_DEBUG.ATTACH_SESSION(:id); n := DBMS_DEBUG.SET_TIMEOUT(3); END;', { id: init.outBinds.id });
+      await this.dbg.execute('BEGIN DBMS_DEBUG.ATTACH_SESSION(:id); END;', { id: init.outBinds.id });
       const sync = await this.#runtime(`DBMS_DEBUG.SYNCHRONIZE(r, ${INFO})`);
       if (sync.rc !== 0) throw new Error(`無法開始偵錯（DBMS_DEBUG 回傳 ${sync.rc}）`);
       const failed = [];
@@ -92,7 +94,7 @@ class PlsqlDebugger {
 
   /** @param {string} call */
   async #runtime(call) {
-    const r = await this.dbg.execute(`DECLARE r DBMS_DEBUG.runtime_info; BEGIN :rc := ${call};
+    const r = await this.dbg.execute(`DECLARE r DBMS_DEBUG.runtime_info; t BINARY_INTEGER := ${WAIT_RUN}; BEGIN :rc := ${call};
       :line := r.line#; :reason := r.reason; :depth := r.stackdepth; :term := r.terminated; :oer := r.oer;
       :name := r.program.name; :owner := r.program.owner; :ns := r.program.namespace; END;`,
     { rc: OUT_N, line: OUT_N, reason: OUT_N, depth: OUT_N, term: OUT_N, oer: OUT_N, name: OUT_S, owner: OUT_S, ns: OUT_N });
@@ -178,7 +180,7 @@ class PlsqlDebugger {
   }
 
   async #stack() {
-    const r = await this.dbg.execute(`DECLARE b DBMS_DEBUG.backtrace_table; i BINARY_INTEGER; s VARCHAR2(4000); BEGIN
+    const r = await this.dbg.execute(`DECLARE t BINARY_INTEGER := ${WAIT_REPLY}; b DBMS_DEBUG.backtrace_table; i BINARY_INTEGER; s VARCHAR2(4000); BEGIN
       DBMS_DEBUG.PRINT_BACKTRACE(b); i := b.LAST;
       WHILE i IS NOT NULL AND LENGTH(NVL(s, 'x')) < 3500 LOOP s := s || b(i).owner || CHR(9) || b(i).name || CHR(9) || b(i).line# || CHR(9) || b(i).namespace || CHR(10); i := b.PRIOR(i); END LOOP;
       :s := s; END;`, { s: OUT_S });
@@ -203,7 +205,7 @@ class PlsqlDebugger {
         binds[`n${k}`] = n; binds[`r${k}`] = OUT_N; binds[`v${k}`] = { ...OUT_S, maxSize: 32767 };
         return `BEGIN :r${k} := DBMS_DEBUG.GET_VALUE(:n${k}, :f, :v${k}); EXCEPTION WHEN OTHERS THEN :r${k} := -1; END;`;
       }).join('\n');
-      const r = (await this.dbg.execute(`BEGIN\n${body}\nEND;`, binds)).outBinds;
+      const r = (await this.dbg.execute(`DECLARE t BINARY_INTEGER := ${WAIT_REPLY}; BEGIN\n${body}\nEND;`, binds)).outBinds;
       part.forEach((name, k) => {
         const rc = r[`r${k}`];
         const note = VALUE_NOTE[/** @type {keyof typeof VALUE_NOTE} */ (rc)];
@@ -222,7 +224,8 @@ class PlsqlDebugger {
     if (!/^[A-Za-z][\w$#.]*(\([^;]*\))?$/.test(name)) throw new Error(`變數名稱不正確：${name}`);
     const e = String(expr).trim();
     if (!e || /;/.test(e.replace(/'(?:[^']|'')*'/g, ''))) throw new Error('請輸入一個運算式，不可包含分號');
-    const r = await this.dbg.execute('BEGIN :rc := DBMS_DEBUG.SET_VALUE(0, :s); END;', { rc: OUT_N, s: `${name} := ${e};` });
+    const r = await this.dbg.execute(`DECLARE t BINARY_INTEGER := ${WAIT_REPLY}; BEGIN :rc := DBMS_DEBUG.SET_VALUE(0, :s); END;`, { rc: OUT_N, s: `${name} := ${e};` });
+    if (r.outBinds.rc === RC_TIMEOUT) throw new Error(`資料庫沒有及時回應，不確定 ${name} 是否已修改`);
     if (r.outBinds.rc !== 0) throw new Error(`無法修改 ${name}（DBMS_DEBUG 回傳 ${r.outBinds.rc}）；文字請加單引號`);
     return (await this.values([name], 0, true))[0];
   }
@@ -237,7 +240,7 @@ class PlsqlDebugger {
     if (!starting) this.#paused();
     const ns = b.type === 'PACKAGE BODY' || b.type === 'TYPE BODY' ? NAMESPACE.BODY : b.type === 'TRIGGER' ? NAMESPACE.TRIGGER : NAMESPACE.TOP;
     const src = await this.#source(b.owner, b.name, ns);
-    const r = await this.dbg.execute(`DECLARE p DBMS_DEBUG.program_info; n BINARY_INTEGER; l BINARY_INTEGER := :line; rc BINARY_INTEGER; BEGIN
+    const r = await this.dbg.execute(`DECLARE t BINARY_INTEGER := ${WAIT_REPLY}; p DBMS_DEBUG.program_info; n BINARY_INTEGER; l BINARY_INTEGER := :line; rc BINARY_INTEGER; BEGIN
       p.namespace := :ns; p.name := :name; p.owner := :owner; p.dblink := NULL;
       FOR i IN 0..15 LOOP rc := DBMS_DEBUG.SET_BREAKPOINT(p, l + i, n); IF rc = 0 THEN l := l + i; EXIT; END IF; END LOOP;
       :rc := rc; :n := n; :actual := l; END;`, { line: b.line - src.offset, ns, name: b.name, owner: b.owner, rc: OUT_N, n: OUT_N, actual: OUT_N });
@@ -254,7 +257,7 @@ class PlsqlDebugger {
     const key = `${b.owner}.${b.name}.${b.type}:${b.line}`;
     const n = this.breakpoints.get(key);
     if (n === undefined) return;
-    await this.dbg.execute('BEGIN :rc := DBMS_DEBUG.DELETE_BREAKPOINT(:n); END;', { rc: OUT_N, n });
+    await this.dbg.execute(`DECLARE t BINARY_INTEGER := ${WAIT_REPLY}; BEGIN :rc := DBMS_DEBUG.DELETE_BREAKPOINT(:n); END;`, { rc: OUT_N, n });
     this.breakpoints.delete(key);
   }
 

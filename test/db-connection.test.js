@@ -40,6 +40,36 @@ test('連線與執行（Oracle）', { skip }, async (t) => {
       await b.call('disconnect', sid);
     });
 
+  await t.test('資料編輯等待鎖定時可以停止或強制中斷，變更不會寫入', async () => {
+      await exec(main, `CREATE TABLE ${T}_E (a NUMBER PRIMARY KEY, b NUMBER);\nINSERT INTO ${T}_E VALUES (1, 1);\nINSERT INTO ${T}_E VALUES (2, 2);\nCOMMIT;`);
+      const sid = await connect();
+      const e = await call('editLoad', { sid, table: `${T}_E`, tail: 'ORDER BY a' });
+      const changes = { updates: e.rows.map((x) => ({ rowid: x.rowid, values: { B: '9' } })) };
+      const sum = async () => (await exec(sid, `SELECT SUM(b) FROM ${T}_E;`))[0].rows[0][0];
+      await exec(main, `UPDATE ${T}_E SET a = a WHERE a = 2;`); // 鎖住第 2 列：第 1 列已更新才開始等待
+
+      let p = assert.rejects(call('editApply', { sid, table: `${T}_E`, changes }), /ORA-01013/);
+      await sleep(500);
+      await call('cancel', sid);
+      await exec(main, 'ROLLBACK;'); // 等待鎖定時，資料庫要到鎖定釋放才會處理停止要求
+      await p;
+      assert.equal(await sum(), 3);
+      await exec(main, `UPDATE ${T}_E SET a = a WHERE a = 2;`);
+
+      p = assert.rejects(call('editApply', { sid, table: `${T}_E`, changes }), /都沒有寫入/);
+      await sleep(500);
+      const f = await call('forceStop', sid, { reconnect: true });
+      await p;
+      assert.ok(f.reconnected, f.error);
+      const s = (await call('state')).sessions.find((x) => x.id === sid);
+      assert.ok(s && !s.running && !s.pending);
+      assert.equal(await sum(), 3);
+      await exec(main, 'ROLLBACK;');
+      assert.equal((await call('editApply', { sid, table: `${T}_E`, changes })).count, 2);
+      assert.equal(await sum(), 18);
+      await call('disconnect', sid);
+    });
+
   await t.test('取消連線：主機沒有回應時不必等', async () => {
       const sockets = [];
       const server = net.createServer((c) => sockets.push(c)).listen(0, '127.0.0.1');
